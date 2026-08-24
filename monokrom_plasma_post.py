@@ -1,0 +1,819 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+# ***************************************************************************
+# *   Copyright (c) 2025 james                                                *
+# *                                                                         *
+# *   This file is part of the FreeCAD CAx development system.              *
+# *                                                                         *
+# *   This program is free software; you can redistribute it and/or modify  *
+# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
+# *   as published by the Free Software Foundation; either version 2 of     *
+# *   the License, or (at your option) any later version.                   *
+# *   for detail see the LICENCE text file.                                 *
+# *                                                                         *
+# *   FreeCAD is distributed in the hope that it will be useful,            *
+# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+# *   GNU Lesser General Public License for more details.                   *
+# *                                                                         *
+# *   You should have received a copy of the GNU Library General Public     *
+# *   License along with FreeCAD; if not, write to the Free Software        *
+# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  *
+# *   USA                                                                   *
+# *                                                                         *
+# ***************************************************************************
+
+"""
+Monokrom Plasma Post Processor for FreeCAD CAM
+Generates G-code compatible with Monokrom Plasma on LinuxCNC.
+
+Outputs the Monokrom 'magic comment' (o=0,...) containing cutting parameters,
+HAL feed rate references, and LinuxCNC-specific commands.
+"""
+
+from typing import Any, Dict
+import copy
+
+from Path.Post.Processor import PostProcessor
+
+from Machine.models.machine import OutputUnits
+import Path
+import FreeCAD
+
+translate = FreeCAD.Qt.translate
+
+DEBUG = True
+if DEBUG:
+    Path.Log.setLevel(Path.Log.Level.DEBUG, Path.Log.thisModule())
+    Path.Log.trackModule(Path.Log.thisModule())
+else:
+    Path.Log.setLevel(Path.Log.Level.INFO, Path.Log.thisModule())
+
+Path.Log.debug("monokrom_plasma.py module loaded")
+
+Values = Dict[str, Any]
+
+POST_TYPE = "machine"
+
+# Mapping of FreeCAD material names to Monokrom material type codes
+MATERIAL_TYPE_MAP = {
+    "steel": "ms",
+    "mild steel": "ms",
+    "carbon steel": "ms",
+    "low carbon steel": "ms",
+    "structural steel": "ms",
+    "hot rolled steel": "ms",
+    "stainless": "ss",
+    "stainless steel": "ss",
+    "304": "ss",
+    "316": "ss",
+    "304l": "ss",
+    "316l": "ss",
+    "alum": "al",
+    "aluminium": "al",
+    "aluminum": "al",
+    "aluminum alloy": "al",
+    "5052": "al",
+    "6061": "al",
+    "copper": "cp",
+    "brass": "br",
+}
+
+
+class MonokromPlasma(PostProcessor):
+    """
+    Post processor for Monokrom Plasma on LinuxCNC.
+
+    Generates G-code with:
+    - Magic comment (o=0,...) with cutting parameters per operation
+    - HAL feed rate reference: F#<_hal[plasmac.cut-feed-rate]>
+    - Torch control (M3 $0 S1 / M5 $0)
+    - Material type detection from FreeCAD material name
+    - Statistics (pierces, cut length)
+    - Metric and inch support
+    """
+
+    @classmethod
+    def get_common_property_schema(cls):
+        """Override common properties with Monokrom-specific defaults."""
+        common_props = copy.deepcopy(super().get_common_property_schema())
+
+        for prop in common_props:
+            if prop["name"] == "file_extension":
+                prop["default"] = "ngc"
+            elif prop["name"] == "supports_tool_radius_compensation":
+                prop["default"] = True
+            elif prop["name"] == "preamble":
+                prop["default"] = ""
+            elif prop["name"] == "postamble":
+                prop["default"] = ""
+            elif prop["name"] == "safetyblock":
+                prop["default"] = "G40 G49 G80"
+
+        return common_props
+
+    @classmethod
+    def get_property_schema(cls):
+        """Return schema for Monokrom-specific configurable properties."""
+        return [
+            {
+                "name": "pierce_delay",
+                "type": "integer",
+                "runtime": True,
+                "label": translate("CAM", "Pierce Delay"),
+                "default": 300,
+                "min": 0,
+                "max": 10000,
+                "help": translate(
+                    "CAM",
+                    "Pierce delay in milliseconds to wait after torch ignites before cutting",
+                ),
+            },
+            {
+                "name": "default_thc",
+                "type": "bool",
+                "runtime": True,
+                "label": translate("CAM", "Default THC State"),
+                "default": True,
+                "help": translate(
+                    "CAM",
+                    "Default state for THC (True=on/1, False=off/0) in magic comment",
+                ),
+            },
+            {
+                "name": "include_na",
+                "type": "bool",
+                "label": translate("CAM", "Include Material Name"),
+                "default": False,
+                "help": translate(
+                    "CAM",
+                    "Include material name (na=) parameter in magic comment",
+                ),
+            },
+            {
+                "name": "include_mc",
+                "type": "bool",
+                "label": translate("CAM", "Include Material Type Code"),
+                "default": True,
+                "help": translate(
+                    "CAM",
+                    "Include material type code (mc=) parameter in magic comment",
+                ),
+            },
+            {
+                "name": "default_material_code",
+                "type": "string",
+                "label": translate("CAM", "Default Material Type Code"),
+                "default": "ms",
+                "help": translate(
+                    "CAM",
+                    "Default material type code when material name cannot be mapped. "
+                    "Valid codes: ms (steel), ss (stainless), al (aluminium), "
+                    "cp (copper), br (brass)",
+                ),
+            },
+            {
+                "name": "output_line_numbers",
+                "type": "bool",
+                "runtime": True,
+                "label": translate("CAM", "Output Line Numbers"),
+                "default": False,
+                "help": translate(
+                    "CAM",
+                    "Output line numbers (Nxxxx) before each G-code block",
+                ),
+            },
+            {
+                "name": "suppress_z",
+                "type": "bool",
+                "runtime": True,
+                "label": translate("CAM", "Suppress Z-axis Output"),
+                "default": False,
+                "help": translate(
+                    "CAM",
+                    "When True, Z-axis parameters are stripped from all G-code output. "
+                    "Useful for plasma cutting where Z is controlled by the machine controller. "
+                    "Set to False for operations that need Z output (drilling, scribing).",
+                ),
+            },
+            {
+                "name": "suppress_z_exceptions",
+                "type": "string",
+                "label": translate("CAM", "Z-Suppression Exceptions"),
+                "default": "",
+                "help": translate(
+                    "CAM",
+                    "Comma-separated list of operation labels that should output Z-axis "
+                    "even when suppress_z is True. Example: 'Drill,Hole'",
+                ),
+            },
+        ]
+
+    def __init__(
+        self,
+        job,
+        tooltip=translate("CAM", "Monokrom Plasma post processor for LinuxCNC"),
+        tooltipargs=[],
+        units="Metric",
+    ) -> None:
+        super().__init__(
+            job=job,
+            tooltip=tooltip,
+            tooltipargs=tooltipargs,
+            units=units,
+        )
+        Path.Log.debug("Monokrom Plasma post processor initialized.")
+
+        # Torch commands with LinuxCNC plasma extensions
+        # Use valid G-code base commands with annotations for custom output
+        self.TorchIgniteCommand = Path.Command("M3")
+        self.TorchIgniteCommand.addAnnotations({"torch": "ignite"})
+        self.TorchExtinguishCommand = Path.Command("M5")
+        self.TorchExtinguishCommand.addAnnotations({"torch": "extinguish"})
+
+        # State tracking
+        self._torch_active = False
+        self._last_z = None
+        self._pierce_count = 0
+        self._cut_length = 0.0
+
+    def apply_configuration_bundle(self, overrides=None):
+        """Override to preserve custom values after the base resets self.values."""
+        super().apply_configuration_bundle(overrides)
+        # The base class resets self.values = {} and only merges machine config.
+        # Re-run init_values to restore custom values like PRECISION, UNITS_PER_MM, etc.
+        self.init_values(self.values)
+
+    def init_values(self, values: Values) -> None:
+        """Initialize values used throughout the postprocessor."""
+        super().init_values(values)
+
+        values["ENABLE_COOLANT"] = True
+        values["POSTPROCESSOR_FILE_NAME"] = __name__
+
+        # Parameter order for G-code output
+        values["PARAMETER_ORDER"] = "XYZABCIJFSTQRLHDP"
+
+        # Unit handling - use OutputUnits enum to match base class expectations
+        if self.units == "Imperial":
+            values["OUTPUT_UNITS"] = OutputUnits.IMPERIAL
+            values["UNITS_PER_MM"] = 25.4
+            values["PRECISION"] = 4
+        else:
+            values["OUTPUT_UNITS"] = OutputUnits.METRIC
+            values["UNITS_PER_MM"] = 1
+            values["PRECISION"] = 6
+
+        # Line numbers
+        values["LINE_NUMBERS"] = self.values.get("OUTPUT_LINE_NUMBERS", False)
+
+    def _expand_prefix(self, postables):
+        """Build and inject the LinuxCNC-specific preamble."""
+        preamble = []
+
+        # Units
+        if self.values["OUTPUT_UNITS"] == "inch":
+            preamble.append("G20 (units: inches)")
+        else:
+            preamble.append("G21 (units: metric)")
+
+        # Standard setup
+        preamble.append("G40 (cutter compensation: off)")
+        preamble.append("G90 (distance mode: absolute)")
+        preamble.append("M52 P1 (adaptive feed: on)")
+        preamble.append("M65 P2 (enable THC)")
+        preamble.append("M65 P3 (enable torch)")
+        preamble.append("M68 E3 Q0 (velocity 100%)")
+
+        # Path blending tolerances
+        if self.values["OUTPUT_UNITS"] == "inch":
+            preamble.append('G64 P0.01 Q0.001 (tracking tolerances: 0.001")')
+        else:
+            preamble.append("G64 P0.0254 Q0.025 (tracking tolerances: 0.0254mm)")
+
+        self.values["PREAMBLE"] = "\n".join(preamble)
+        super()._expand_prefix(postables)
+
+    def _expand_postprocessor_commands(self, postables):
+        """Apply Monokrom-specific transformations to postables."""
+        Path.Log.debug("MonokromPlasma: Applying Monokrom-specific transformations")
+        self._strip_z_axis(postables)
+        self._inject_magic_comment(postables)
+        self._inject_torch_control(postables)
+        self._inject_hal_feed(postables)
+        self._calculate_statistics(postables)
+        self._set_postamble()
+
+    def _strip_z_axis(self, postables):
+        """Strip Z-axis parameters from commands based on suppress_z setting.
+
+        At the job level, self.values['SUPPRESS_Z'] controls whether Z is
+        stripped from all operations. At the operation level, each item's
+        Label is checked against suppress_z_exceptions — if the label is
+        in the exceptions list, Z is preserved for that operation.
+        """
+        Path.Log.debug(f"_strip_z_axis: SUPPRESS_Z={self.values.get('SUPPRESS_Z', 'NOT_SET')}")
+        Path.Log.debug(f"_strip_z_axis: SUPPRESS_Z_EXCEPTIONS={self.values.get('SUPPRESS_Z_EXCEPTIONS', 'NOT_SET')}")
+        if not self.values.get("SUPPRESS_Z", False):
+            Path.Log.debug("_strip_z_axis: SUPPRESS_Z is False, skipping")
+            return
+
+        exceptions_str = self.values.get("SUPPRESS_Z_EXCEPTIONS", "")
+        exceptions = set()
+        if exceptions_str:
+            exceptions = {name.strip() for name in exceptions_str.split(",") if name.strip()}
+
+        for section_name, sublist in postables:
+            for item in sublist:
+                if not hasattr(item, "Path") or not item.Path:
+                    continue
+
+                # Check if this operation is an exception
+                item_label = getattr(item, "Label", "")
+                if item_label in exceptions:
+                    continue
+
+                new_commands = []
+                for cmd in item.Path.Commands:
+                    if "Z" in cmd.Parameters:
+                        params = dict(cmd.Parameters)
+                        del params["Z"]
+                        cmd.Parameters = params
+                    new_commands.append(cmd)
+
+                item.Path = Path.Path(new_commands)
+
+    def _inject_magic_comment(self, postables):
+        """Inject the Monokrom magic comment (o=0,...) before each operation.
+
+        The magic comment contains cutting parameters that Monokrom uses to
+        configure the plasma cutting process dynamically.
+        """
+        precision = self.values["PRECISION"]
+        units_per_mm = self.values["UNITS_PER_MM"]
+        output_units = self.values["OUTPUT_UNITS"]
+
+        for section_name, sublist in postables:
+            for item in sublist:
+                if not hasattr(item, "Path") or not item.Path:
+                    continue
+
+                # Get operation heights
+                pierce_height = self._get_operation_height(item, "StartDepth", 3.5)
+                cut_height = self._get_operation_height(item, "FinalDepth", 1.5)
+
+                # Get tool parameters
+                tool = getattr(item, "Tool", None)
+                if tool:
+                    kerf = float(getattr(tool, "Diameter", 1.5))
+                    end_delay = float(getattr(tool, "EndDelay", 0))
+                    thc_enable = getattr(tool, "THCEnable", None)
+                    cut_volts = getattr(tool, "CutVolts", None)
+                    cut_amps = getattr(tool, "CutAmps", None)
+                    pj_height = float(getattr(tool, "PuddleJumpHeight", 0)) if getattr(tool, "PuddleJumpHeight", None) is not None else None
+                    pj_delay = float(getattr(tool, "PuddleJumpDelay", 0)) if getattr(tool, "PuddleJumpDelay", None) is not None else None
+                else:
+                    kerf = 1.5
+                    end_delay = 0
+                    thc_enable = None
+                    cut_volts = None
+                    cut_amps = None
+                    pj_height = None
+                    pj_delay = None
+
+                # Get feed rate from operation
+                feed_rate = getattr(item, "HoriFeed", 1600)
+
+                # Get material thickness from job
+                material_thickness = 8.0
+                job = getattr(self, "job", None)
+                if job:
+                    if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
+                        material_thickness = float(job.Stock.Thickness)
+
+                # Get material name for type detection
+                material_name = "Unknown"
+                if job:
+                    if hasattr(job, "Material") and hasattr(job.Material, "Name"):
+                        material_name = str(job.Material.Name)
+                    elif hasattr(job, "Stock") and hasattr(job.Stock, "Material"):
+                        material_name = str(job.Stock.Material)
+
+                # Convert values to output units
+                if output_units == "inch":
+                    kw = kerf / units_per_mm
+                    ph = pierce_height / units_per_mm
+                    ch = cut_height / units_per_mm
+                    fr = feed_rate / units_per_mm
+                    mt = material_thickness / units_per_mm
+                else:
+                    kw = kerf
+                    ph = pierce_height
+                    ch = cut_height
+                    fr = feed_rate
+                    mt = material_thickness
+
+                # Pierce delay in seconds
+                pierce_delay_sec = self.values["PIERCE_DELAY"] / 1000.0
+
+                # THC state
+                if thc_enable is not None:
+                    th = int(thc_enable)
+                else:
+                    th = int(self.values["DEFAULT_THC"])
+
+                # Material type code
+                mc = None
+                if self.values["INCLUDE_MC"]:
+                    mc = self._get_material_type_code(material_name)
+
+                # Build magic comment parts
+                parts = [
+                    "o=0",
+                    "kw={:.{}f}".format(kw, precision),
+                    "ph={:.{}f}".format(ph, precision),
+                    "pd={:.{}f}".format(pierce_delay_sec, precision),
+                    "ch={:.{}f}".format(ch, precision),
+                    "fr={:.{}f}".format(fr, precision),
+                    "mt={:.{}f}".format(mt, precision),
+                    "th={}".format(th),
+                    "cv={}".format(int(cut_volts) if cut_volts is not None else 99),
+                    "pe={:.{}f}".format(end_delay, precision),
+                    "jh={:.{}f}".format(
+                        pj_height if pj_height is not None else 0, precision
+                    ),
+                    "jd={:.{}f}".format(
+                        pj_delay if pj_delay is not None else 0, precision
+                    ),
+                ]
+
+                # Conditionally include optional parameters
+                if cut_amps is not None:
+                    parts.append("ca={}".format(int(cut_amps)))
+
+                if mc:
+                    parts.append("mc={}".format(mc))
+
+                if self.values["INCLUDE_NA"]:
+                    parts.append("na={}".format(material_name))
+
+                magic_text = "(" + ",".join(parts) + ")"
+                magic_cmd = Path.Command(magic_text)
+
+                # Create hal_feed command to follow magic comment
+                hal_feed_cmd = Path.Command("")
+                hal_feed_cmd.addAnnotations({"allow_unsupported": "True", "hal_feed_text": "F#<_hal[plasmac.cut-feed-rate]>"})
+
+                # Prepend magic comment and hal_feed to operation path
+                new_commands = [magic_cmd, hal_feed_cmd] + list(item.Path.Commands)
+                item.Path = Path.Path(new_commands)
+
+                # Only inject once — into the first operation
+                return
+
+    def _inject_torch_control(self, postables):
+        """Handle torch ignition/extinguishment based on Z-axis movement.
+
+        Injects M3 $0 S1 before cutting moves and M5 $0 after cutting ends,
+        based on Z-axis position changes.
+        """
+        for section_name, sublist in postables:
+            for item in sublist:
+                if not hasattr(item, "Path") or not item.Path:
+                    continue
+
+                cut_height = self._get_operation_height(item, "FinalDepth", 0)
+                # Use a small tolerance to account for tool compensation offsets
+                tolerance = 0.01
+
+                # Reset state for each operation
+                new_commands = []
+                self._torch_active = False
+                self._last_z = None
+
+                for cmd in item.Path.Commands:
+                    # Skip magic comment commands (they have no name)
+                    if cmd.Name == "":
+                        new_commands.append(cmd)
+                        continue
+
+                    # Handle torch control based on Z movement
+                    if "Z" not in cmd.Parameters:
+                        new_commands.append(cmd)
+                        continue
+
+                    z_val = cmd.Parameters["Z"]
+
+                    if not self._torch_active and self._last_z is not None:
+                        # Ignite when Z moves to cut height or below (with tolerance)
+                        if abs(z_val) <= abs(cut_height) + tolerance:
+                            ignite_cmd = Path.Command("M3")
+                            ignite_cmd.addAnnotations({"torch": "ignite"})
+                            new_commands.append(ignite_cmd)
+                            self._torch_active = True
+
+                    elif self._torch_active and self._last_z is not None:
+                        # Extinguish when Z moves above cut height (with tolerance)
+                        if z_val > cut_height + tolerance:
+                            extinguish_cmd = Path.Command("M5")
+                            extinguish_cmd.addAnnotations({"torch": "extinguish"})
+                            new_commands.append(extinguish_cmd)
+                            self._torch_active = False
+
+                    self._last_z = z_val
+                    new_commands.append(cmd)
+
+                item.Path = Path.Path(new_commands)
+
+    def _inject_hal_feed(self, postables):
+        """HAL feed is now injected with the magic comment in _inject_magic_comment."""
+        pass
+
+    def _calculate_statistics(self, postables):
+        """Calculate cut statistics (pierce count and total cut length).
+
+        Tracks pierce events (M3 $0 S1) and linear/arc move distances
+        to produce a statistics section at the end of the program.
+        """
+        import math as math_module
+
+        units_per_mm = self.values["UNITS_PER_MM"]
+        output_units = self.values["OUTPUT_UNITS"]
+
+        self._pierce_count = 0
+        self._cut_length = 0.0
+        current_x = 0.0
+        current_y = 0.0
+        cutting = False
+
+        for section_name, sublist in postables:
+            for item in sublist:
+                if not hasattr(item, "Path") or not item.Path:
+                    continue
+
+                for cmd in item.Path.Commands:
+                    if cmd.Name == "M3" and cmd.Annotations.get("torch") == "ignite":
+                        self._pierce_count += 1
+                        cutting = True
+                    elif cmd.Name == "M5" and cmd.Annotations.get("torch") == "extinguish":
+                        cutting = False
+                    elif cmd.Name == "G0":
+                        # Rapid moves not counted in cut length
+                        x = cmd.Parameters.get("X", current_x)
+                        y = cmd.Parameters.get("Y", current_y)
+                        if output_units == "inch":
+                            x = x * units_per_mm
+                            y = y * units_per_mm
+                        current_x = x
+                        current_y = y
+                    elif cmd.Name == "G1":
+                        # Linear cutting move
+                        if cutting:
+                            x = cmd.Parameters.get("X", current_x)
+                            y = cmd.Parameters.get("Y", current_y)
+                            if output_units == "inch":
+                                x = x * units_per_mm
+                                y = y * units_per_mm
+                            dx = x - current_x
+                            dy = y - current_y
+                            self._cut_length += math_module.sqrt(dx * dx + dy * dy)
+                            current_x = x
+                            current_y = y
+                    elif cmd.Name in ("G2", "G3"):
+                        # Arc move - always count in cut length
+                        x = cmd.Parameters.get("X", current_x)
+                        y = cmd.Parameters.get("Y", current_y)
+                        i = cmd.Parameters.get("I", 0)
+                        j = cmd.Parameters.get("J", 0)
+
+                        if output_units == "inch":
+                            x = x * units_per_mm
+                            y = y * units_per_mm
+                            i = i * units_per_mm
+                            j = j * units_per_mm
+
+                        radius = math_module.sqrt(i * i + j * j)
+                        if radius > 0:
+                            # Check for full circle (start == end point)
+                            dx = x - current_x
+                            dy = y - current_y
+                            start_end_dist = math_module.sqrt(dx * dx + dy * dy)
+
+                            if start_end_dist < 1e-6:
+                                # Full circle
+                                arc_length = 2.0 * math_module.pi * radius
+                            else:
+                                # Partial arc: angle from geometry
+                                cos_theta = (i * (x - i) + j * (y - j)) / (radius * radius)
+                                if cos_theta > 1.0:
+                                    cos_theta = 1.0
+                                elif cos_theta < -1.0:
+                                    cos_theta = -1.0
+                                angle = math_module.acos(cos_theta)
+                                arc_length = radius * angle
+                                # For G3 (CCW), if angle seems too small it might be a large arc
+                                # G3 CCW: if the computed angle < π but the vector cross product
+                                # suggests CCW, the actual arc is 2π - angle
+                                if cmd.Name == "G3" and angle < math_module.pi:
+                                    cross = i * dy - j * dx
+                                    if cross < 0:
+                                        arc_length = radius * (2.0 * math_module.pi - angle)
+                                # For G2 (CW), if angle seems too small it might be a large arc
+                                elif cmd.Name == "G2" and angle < math_module.pi:
+                                    cross = i * dy - j * dx
+                                    if cross > 0:
+                                        arc_length = radius * (2.0 * math_module.pi - angle)
+
+                            self._cut_length += arc_length
+
+                        current_x = x
+                        current_y = y
+
+    def _set_postamble(self):
+        """Build and set the LinuxCNC-specific postamble with statistics."""
+        precision = self.values["PRECISION"]
+        units_per_mm = self.values["UNITS_PER_MM"]
+        output_units = self.values["OUTPUT_UNITS"]
+
+        postamble = []
+
+        # End of material setup markers
+        postamble.append(";")
+        postamble.append(";begin post-amble")
+
+        # Standard teardown
+        postamble.append("G40 (cutter compensation: off)")
+        postamble.append("G90 (distance mode: absolute)")
+        postamble.append("M65 P2 (enable THC)")
+        postamble.append("M65 P3 (enable torch)")
+        postamble.append("M68 E3 Q0 (velocity 100%)")
+        postamble.append("M5 $-1 (backup stop)")
+
+        # Statistics
+        postamble.append(";")
+        postamble.append(";begin statistics")
+        if self._pierce_count > 0:
+            postamble.append("\n ;Pierces = {}".format(self._pierce_count))
+            if output_units == "inch":
+                cut_len_inch = self._cut_length / units_per_mm
+                postamble.append(
+                    "\n ;   Cuts = {},    Length = {:.2f}\"".format(
+                        self._pierce_count, cut_len_inch
+                    )
+                )
+            else:
+                postamble.append(
+                    "\n ;   Cuts = {},    Length = {:.3f}mm".format(
+                        self._pierce_count, self._cut_length
+                    )
+                )
+        postamble.append(";end statistics")
+        postamble.append(";")
+
+        # Program end
+        postamble.append("M30 (end program)")
+
+        self.values["POSTAMBLE"] = "\n".join(postamble)
+
+    def _convert_spindle_command(self, command: Path.Command) -> str:
+        """Convert spindle commands to Monokrom-specific torch commands.
+
+        Outputs M3 $0 S1 for torch ignite and M5 $0 for torch extinguish.
+        """
+        if command.Annotations.get("torch") == "ignite":
+            return "M3 $0 S1  (plasma start)"
+        elif command.Annotations.get("torch") == "extinguish":
+            return "M5 $0  (plasma end)"
+        # Suppress original CAM spindle commands — we manage torch ourselves
+        return ""
+
+    def _convert_generic_command(self, command: Path.Command) -> str:
+        """Handle commands with raw_output annotation (LinuxCNC-specific syntax)."""
+        raw = command.Annotations.get("hal_feed_text")
+        if raw:
+            return raw
+        return super()._convert_generic_command(command)
+
+    def _get_material_type_code(self, material_name):
+        """Map a FreeCAD material name to a Monokrom material type code.
+
+        Uses a case-insensitive lookup against a predefined mapping.
+        Falls back to the default_material_code property if no match found.
+        """
+        if not material_name or material_name == "Unknown":
+            return self.values["DEFAULT_MATERIAL_CODE"]
+
+        name_lower = material_name.lower().strip()
+
+        # Direct lookup
+        if name_lower in MATERIAL_TYPE_MAP:
+            return MATERIAL_TYPE_MAP[name_lower]
+
+        # Partial match - check if any key is contained in the material name
+        for key, code in MATERIAL_TYPE_MAP.items():
+            if key in name_lower:
+                return code
+
+        # No match found - return default
+        return self.values["DEFAULT_MATERIAL_CODE"]
+
+    def _get_operation_height(self, item, height_type, default):
+        """Get operation height (StartDepth/FinalDepth) from path object."""
+        try:
+            if hasattr(item, height_type):
+                value = getattr(item, height_type)
+                if value is not None:
+                    return float(value)
+            elif hasattr(item, "Base") and hasattr(item.Base, height_type):
+                value = getattr(item.Base, height_type)
+                if value is not None:
+                    return float(value)
+            else:
+                proxy = getattr(item, "Proxy", None)
+                if proxy and hasattr(proxy, height_type):
+                    value = getattr(proxy, height_type)
+                    if value is not None:
+                        return float(value)
+        except (AttributeError, TypeError, ValueError) as e:
+            Path.Log.debug(f"MonokromPlasma: Could not get {height_type}: {e}")
+        return default
+
+    def get_sanity_checks(self, job):
+        """Monokrom-specific sanity checks."""
+        Path.Log.track("MonokromPlasma.get_sanity_checks() called")
+        squawks = []
+
+        # Check pierce delay vs material thickness
+        pierce_delay = self.values.get("PIERCE_DELAY", 300)
+        material_thickness = 8.0
+        if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
+            material_thickness = float(job.Stock.Thickness)
+
+        recommended_delay = max(200, int(material_thickness * 50))
+        if pierce_delay < recommended_delay:
+            squawks.append(
+                self._create_squawk(
+                    "NOTE",
+                    f"Pierce delay ({pierce_delay}ms) may be short for "
+                    f"{material_thickness:.1f}mm material. Consider: {recommended_delay}ms",
+                )
+            )
+
+        # Check feed rate reasonableness
+        for op in getattr(job.Operations, "Group", []):
+            feed = getattr(op, "HoriFeed", 0)
+            if feed > 5000:
+                squawks.append(
+                    self._create_squawk(
+                        "CAUTION",
+                        f"High feed rate ({feed}) in operation '{op.Label}' - "
+                        f"verify compatibility with Monokrom/PlasmaC",
+                    )
+                )
+
+        # Check material type mapping
+        material_name = "Unknown"
+        if hasattr(job, "Material") and hasattr(job.Material, "Name"):
+            material_name = str(job.Material.Name)
+        elif hasattr(job, "Stock") and hasattr(job.Stock, "Material"):
+            material_name = str(job.Stock.Material)
+
+        if self.values["INCLUDE_MC"]:
+            code = self._get_material_type_code(material_name)
+            if code == self.values["DEFAULT_MATERIAL_CODE"] and material_name != "Unknown":
+                squawks.append(
+                    self._create_squawk(
+                        "NOTE",
+                        f"Material '{material_name}' not recognized - using default "
+                        f"material code '{code}'. "
+                        f"Recognized: ms (steel), ss (stainless), al (aluminium), "
+                        f"cp (copper), br (brass)",
+                    )
+                )
+
+        Path.Log.track(f"MonokromPlasma.get_sanity_checks() returning {len(squawks)} squawks")
+        return squawks
+
+    @property
+    def tooltip(self):
+        tooltip: str = """
+        This is a postprocessor file for the CAM workbench.
+        It is used to take a pseudo-gcode fragment from a CAM object
+        and output G-code suitable for Monokrom Plasma on LinuxCNC.
+
+        Features:
+        - Magic comment (o=0,...) with cutting parameters per operation
+        - HAL feed rate reference (F#<_hal[plasmac.cut-feed-rate]>)
+        - Torch control (M3 $0 S1 / M5 $0)
+        - Material type detection from FreeCAD material name
+        - Statistics (pierces, cut length)
+        - Metric and inch support
+        - Configurable line numbers
+        - Z-axis suppression for plasma cutting (with operation-level exceptions)
+        """
+        return tooltip
+
+
+# Class aliases for PostProcessorFactory
+Monokrom_Plasma = MonokromPlasma
+Monokromplasma = MonokromPlasma
