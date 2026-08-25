@@ -2,19 +2,9 @@
     "lsp": {
         "ty": {
             "env": {
-                "PYTHONPATH": "$HOME/freecad_env/usr/lib:$HOME/freecad_env/usr/Mod:$HOME/freecad_env/usr/lib/python3.11:$HOME/freecad_env/usr/lib/python3.11/lib-dynload",
-                "PYTHONHOME": "$HOME/freecad_env/usr",
-                "LD_LIBRARY_PATH": "$HOME/freecad_env/usr/lib",
-                "QT_QPA_PLATFORM": "offscreen"
+                "PYTHONPATH": "$HOME/freecad_env/usr/lib:$HOME/freecad_env/usr/Mod:$HOME/freecad_env/usr/lib/python3.11:$HOME/freecad_env/usr/lib/python3.11/lib-dynload"
             }
         },
-        "ruff": {
-            "env": {
-                "PYTHONPATH": "$HOME/freecad_env/usr/lib:$HOME/freecad_env/usr/Mod:$HOME/freecad_env/usr/lib/python3.11:$HOME/freecad_env/usr/lib/python3.11/lib-dynload",
-                "PYTHONHOME": "$HOME/freecad_env/usr",
-                "LD_LIBRARY_PATH": "$HOME/freecad_env/usr/lib",
-                "QT_QPA_PLATFORM": "offscreen"
-            }
-        }
+        "ruff": {}
     }
 }

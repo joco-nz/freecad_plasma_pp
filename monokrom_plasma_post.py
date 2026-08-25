@@ -114,7 +114,21 @@ class MonokromPlasma(PostProcessor):
 
     @classmethod
     def get_property_schema(cls):
-        """Return schema for Monokrom-specific configurable properties."""
+        """
+        Return schema for Monokrom-specific configurable properties.
+
+        Each property is a dictionary with the following keys:
+        - name: str - Internal property name (used as key in machine.postprocessor_properties)
+        - type: str - Property type: 'bool', 'int', 'float', 'str', 'text', 'choice', 'file'
+        - label: str - Human-readable label for the UI
+        - default: Any - Default value for the property
+        - runtime: Bool - True means only appears on the post-process Overview tab, written to .postprocessor_properties
+        - help: str - Help text describing the property
+        - Additional type-specific keys:
+          - For 'int'/'float': min, max, decimals (float only)
+          - For 'choice': choices (list of valid values)
+          - For 'file': filters (file type filters)
+        """
         return [
             {
                 "name": "pierce_delay",
@@ -207,6 +221,18 @@ class MonokromPlasma(PostProcessor):
                     "even when suppress_z is True. Example: 'Drill,Hole'",
                 ),
             },
+            {
+                "name": "tool_change",
+                "type": "bool",
+                "runtime": True,
+                "label": translate("CAM", "Output Tool Change Commands"),
+                "default": False,
+                "help": translate(
+                    "CAM",
+                    "When True, outputs tool change commands (T2 M6) and skips the magic comment. "
+                    "When False (default), suppresses tool change and injects the magic comment.",
+                ),
+            },
         ]
 
     def __init__(
@@ -239,10 +265,38 @@ class MonokromPlasma(PostProcessor):
 
     def apply_configuration_bundle(self, overrides=None):
         """Override to preserve custom values after the base resets self.values."""
+        # Check if user explicitly provided tool_change override
+        user_overrides = {}
+        if overrides is not None:
+            user_overrides = overrides
+        elif self._job:
+            try:
+                import json
+                overrides_str = getattr(self._job, "PostProcessorPropertyOverrides", "{}")
+                if overrides_str and overrides_str != "{}":
+                    user_overrides = json.loads(overrides_str)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        
+        user_provided_tool_change = "tool_change" in user_overrides
+        
         super().apply_configuration_bundle(overrides)
+        # Save tool_change boolean before init_values() overwrites it
+        tool_change_bool = self.values.get("TOOL_CHANGE")
+        if not isinstance(tool_change_bool, bool):
+            tool_change_bool = None
         # The base class resets self.values = {} and only merges machine config.
         # Re-run init_values to restore custom values like PRECISION, UNITS_PER_MM, etc.
         self.init_values(self.values)
+        # Restore tool_change from boolean to string TOOL_CHANGE:
+        # True → "M6" (output tool change + skip magic comment)
+        # False → "" (suppress tool change + inject magic comment)
+        # Default is False (suppress) unless user explicitly set it to True
+        if tool_change_bool is not None:
+            # If user didn't explicitly set tool_change, use False as default
+            # (common schema defaults to True, but plasma posts should suppress by default)
+            effective_tool_change = tool_change_bool if user_provided_tool_change else False
+            self.values["TOOL_CHANGE"] = "M6" if effective_tool_change else ""
 
     def init_values(self, values: Values) -> None:
         """Initialize values used throughout the postprocessor."""
@@ -297,58 +351,63 @@ class MonokromPlasma(PostProcessor):
     def _expand_postprocessor_commands(self, postables):
         """Apply Monokrom-specific transformations to postables."""
         Path.Log.debug("MonokromPlasma: Applying Monokrom-specific transformations")
-        self._strip_z_axis(postables)
         self._inject_magic_comment(postables)
         self._inject_torch_control(postables)
         self._inject_hal_feed(postables)
         self._calculate_statistics(postables)
         self._set_postamble()
 
-    def _strip_z_axis(self, postables):
-        """Strip Z-axis parameters from commands based on suppress_z setting.
+    def _is_z_suppressed(self, operation):
+        """Check if Z-axis output should be suppressed for the given operation.
 
-        At the job level, self.values['SUPPRESS_Z'] controls whether Z is
-        stripped from all operations. At the operation level, each item's
-        Label is checked against suppress_z_exceptions — if the label is
-        in the exceptions list, Z is preserved for that operation.
+        Returns True if Z should be suppressed, False if it should be kept.
         """
-        Path.Log.debug(f"_strip_z_axis: SUPPRESS_Z={self.values.get('SUPPRESS_Z', 'NOT_SET')}")
-        Path.Log.debug(f"_strip_z_axis: SUPPRESS_Z_EXCEPTIONS={self.values.get('SUPPRESS_Z_EXCEPTIONS', 'NOT_SET')}")
         if not self.values.get("SUPPRESS_Z", False):
-            Path.Log.debug("_strip_z_axis: SUPPRESS_Z is False, skipping")
-            return
+            return False
 
         exceptions_str = self.values.get("SUPPRESS_Z_EXCEPTIONS", "")
-        exceptions = set()
-        if exceptions_str:
-            exceptions = {name.strip() for name in exceptions_str.split(",") if name.strip()}
+        if not exceptions_str:
+            return True
 
-        for section_name, sublist in postables:
-            for item in sublist:
-                if not hasattr(item, "Path") or not item.Path:
-                    continue
+        exceptions = {name.strip() for name in exceptions_str.split(",") if name.strip()}
+        op_label = getattr(operation, "Label", "") if operation else ""
+        return op_label not in exceptions
 
-                # Check if this operation is an exception
-                item_label = getattr(item, "Label", "")
-                if item_label in exceptions:
-                    continue
+    def _convert_move(self, command):
+        """Convert move commands to G-code, with optional Z and F suppression.
 
-                new_commands = []
-                for cmd in item.Path.Commands:
-                    if "Z" in cmd.Parameters:
-                        params = dict(cmd.Parameters)
-                        del params["Z"]
-                        cmd.Parameters = params
-                    new_commands.append(cmd)
+        When SUPPRESS_Z is True (for plasma cutting), Z and F parameters are
+        stripped from all move commands except for operations listed in
+        SUPPRESS_Z_EXCEPTIONS (e.g., Drill, Scribe).
+        Also suppresses bare commands that would output only a command name
+        with no parameter letters (e.g., "G0" with no X/Y/Z).
+        """
+        if self._is_z_suppressed(self._operation):
+            # Create a copy of parameters without Z or F
+            params = {k: v for k, v in command.Parameters.items() if k not in ("Z", "F")}
+            command = Path.Command(command.Name, params, command.Annotations)
 
-                item.Path = Path.Path(new_commands)
+        result = super()._convert_move(command)
+        if not result:
+            return result
+
+        # Suppress bare commands (command name with no parameter letters)
+        param_letters = set("XYZABCUIVWFPISJQRDH")
+        if all(ch not in param_letters for ch in result):
+            return None
+
+        return result
 
     def _inject_magic_comment(self, postables):
         """Inject the Monokrom magic comment (o=0,...) before each operation.
 
-        The magic comment contains cutting parameters that Monokrom uses to
-        configure the plasma cutting process dynamically.
+        If TOOL_CHANGE is enabled (actual M6 commands are output), the magic
+        comment is skipped — Monokrom derives parameters from the tool number
+        in the Tx M6 command instead.
         """
+        if self.values["TOOL_CHANGE"]:
+            return
+
         precision = self.values["PRECISION"]
         units_per_mm = self.values["UNITS_PER_MM"]
         output_units = self.values["OUTPUT_UNITS"]
@@ -356,6 +415,10 @@ class MonokromPlasma(PostProcessor):
         for section_name, sublist in postables:
             for item in sublist:
                 if not hasattr(item, "Path") or not item.Path:
+                    continue
+
+                # Only inject into operations, not fixtures or tool controllers
+                if getattr(item, "item_type", None) != "operation":
                     continue
 
                 # Get operation heights
@@ -381,8 +444,18 @@ class MonokromPlasma(PostProcessor):
                     pj_height = None
                     pj_delay = None
 
-                # Get feed rate from operation
-                feed_rate = getattr(item, "HoriFeed", 1600)
+                # Get feed rate from tool controller (HorizFeed is stored in mm/s, convert to mm/min)
+                tc = getattr(item, "ToolController", None)
+                feed_rate = 1600  # default fallback
+                if tc is not None:
+                    try:
+                        raw_value = tc.HorizFeed.Value
+                        feed_rate = float(raw_value) * 60.0  # mm/s -> mm/min
+                        Path.Log.debug(f"_inject_magic_comment: TC HorizFeed.Value={raw_value}, feed_rate={feed_rate}")
+                    except (AttributeError, TypeError, ValueError) as e:
+                        Path.Log.debug(f"_inject_magic_comment: Could not read HorizFeed from TC: {e}")
+                else:
+                    Path.Log.debug(f"_inject_magic_comment: TC is None for operation {item.Label}")
 
                 # Get material thickness from job
                 material_thickness = 8.0
@@ -631,7 +704,6 @@ class MonokromPlasma(PostProcessor):
 
     def _set_postamble(self):
         """Build and set the LinuxCNC-specific postamble with statistics."""
-        precision = self.values["PRECISION"]
         units_per_mm = self.values["UNITS_PER_MM"]
         output_units = self.values["OUTPUT_UNITS"]
 
@@ -674,6 +746,30 @@ class MonokromPlasma(PostProcessor):
         postamble.append("M30 (end program)")
 
         self.values["POSTAMBLE"] = "\n".join(postamble)
+
+    def _expand_tool_change(self, postables):
+        """Suppress M6 commands silently — _expand_pre_item() already handles the comment."""
+        if self.values["TOOL_CHANGE"]:
+            return  # no suppress needed
+
+        def strip_m6(section_name: str, item, section_state: dict):
+            if item.Path:
+                new_commands = [
+                    c for c in item.Path.Commands if c.Name not in ("M6", "M06")
+                ]
+                if len(new_commands) != len(item.Path.Commands):
+                    item.Path = Path.Path(new_commands)
+            return None, None
+
+        self._edit_item_list(postables, strip_m6)
+
+    def _convert_tool_change(self, command: Path.Command) -> str:
+        """Convert M6 tool change to Monokrom format: Tx M6 (tool number first).
+
+        FreeCAD defaults to M6 Tx; Monokrom expects Tx M6.
+        """
+        tool_num = command.Parameters.get("T", 0)
+        return "T{} M6".format(int(tool_num))
 
     def _convert_spindle_command(self, command: Path.Command) -> str:
         """Convert spindle commands to Monokrom-specific torch commands.

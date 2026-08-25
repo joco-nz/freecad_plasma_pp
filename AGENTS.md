@@ -19,6 +19,7 @@ CNC plasma postprocessors for FreeCAD CAM and LinuxCNC/PlasmaC.
 - Do NOT use raw `python3` — it runs system Python (3.13) which cannot import FreeCAD modules
 - Linting (ruff) runs on syntax only and does not need the FreeCAD environment
 - Type checking (ty) needs the FreeCAD environment configured via `openCode.json` LSP env
+- FreeCAD/Path are C++ `.so` modules — ty ignores `unresolved-import` since they require full FreeCAD bootstrap
 
 ## Role: CAM Post-Processor Tester
 - Your target script is a freeCAD Path/CAM G-Code post-processor.
@@ -27,7 +28,7 @@ CNC plasma postprocessors for FreeCAD CAM and LinuxCNC/PlasmaC.
 ## Execution Rules
 - Never try to test by running `python3 monokrom_plasma_post.py` directly. Post-Processors must be evaluated against a CAM Job serialisation stream.
 - When verifying structure, use headless Python snippets executing inside FreeCAD's environment to trigger the PathPost engine.
-- To run test scripts: `~/freecad_env/usr/bin/python test_post.py` or `~/freecad_env/AppRun python test_post.py`
+- To run test scripts: `./test_post.py` (self-contained with shebang and embedded PYTHONPATH)
 - The FreeCAD environment sets `PYTHONHOME`, `LD_LIBRARY_PATH`, and `QT_QPA_PLATFORM` automatically via `AppRun`.
 
 ## Architecture
