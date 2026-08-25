@@ -24,6 +24,7 @@ CNC plasma postprocessors for FreeCAD CAM and LinuxCNC/PlasmaC.
 ## Role: CAM Post-Processor Tester
 - Your target script is a freeCAD Path/CAM G-Code post-processor.
 - Location path: `.local/share/FreeCAD/v26-3/Macro/monokrom_plasma_post.py`
+- All changes are made on the local `monokrom_plasma_post.py` file then copied to the above locaiton path.
 
 ## Execution Rules
 - Never try to test by running `python3 monokrom_plasma_post.py` directly. Post-Processors must be evaluated against a CAM Job serialisation stream.
@@ -68,3 +69,4 @@ Format: `(o=0,kw=...,ph=...,pd=...,ch=...,fr=...,mt=...,th=...,cv=...,pe=...,jh=
 - **Monokrom preamble/postamble are empty strings** by default — the post builds them in `_expand_prefix()` and `_set_postamble()` instead of using the schema defaults.
 - **Arc length calculation** in `_calculate_statistics()` handles full circles vs partial arcs using cross-product sign for G2/G3 direction. This is non-trivial geometry.
 - **SheetCam post** (`LinuxCNC_Monokrom.scpost`) and **FreeCAD Monokrom post** (`monokrom_plasma_post.py`) produce the same magic-comment format but are independently maintained. Changes to the format should be applied to both.
+- **Blank G0 and G1** with no parameters can appear. These lines should not get written to the output gcode files.
