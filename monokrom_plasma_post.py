@@ -33,6 +33,8 @@ HAL feed rate references, and LinuxCNC-specific commands.
 
 from typing import Any, Dict
 import copy
+import math
+import re
 
 from Path.Post.Processor import PostProcessor
 
@@ -42,7 +44,7 @@ import FreeCAD
 
 translate = FreeCAD.Qt.translate
 
-DEBUG = True
+DEBUG = False
 if DEBUG:
     Path.Log.setLevel(Path.Log.Level.DEBUG, Path.Log.thisModule())
     Path.Log.trackModule(Path.Log.thisModule())
@@ -69,7 +71,6 @@ MATERIAL_TYPE_MAP = {
     "316": "ss",
     "304l": "ss",
     "316l": "ss",
-    "alum": "al",
     "aluminium": "al",
     "aluminum": "al",
     "aluminum alloy": "al",
@@ -265,41 +266,14 @@ class MonokromPlasma(PostProcessor):
 
     def apply_configuration_bundle(self, overrides=None):
         """Override to preserve custom values after the base resets self.values."""
-        # Check if user explicitly provided tool_change override
-        user_overrides = {}
-        if overrides is not None:
-            user_overrides = overrides
-        elif self._job:
-            try:
-                import json
-                overrides_str = getattr(self._job, "PostProcessorPropertyOverrides", "{}")
-                if overrides_str and overrides_str != "{}":
-                    user_overrides = json.loads(overrides_str)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        
-        user_provided_tool_change = "tool_change" in user_overrides
-        
         super().apply_configuration_bundle(overrides)
-        # Save tool_change boolean before init_values() overwrites it
-        tool_change_bool = self.values.get("TOOL_CHANGE")
-        if not isinstance(tool_change_bool, bool):
-            tool_change_bool = None
-        # The base class resets self.values = {} and only merges machine config.
-        # Re-run init_values to restore custom values like PRECISION, UNITS_PER_MM, etc.
+        # init_values() handles the bool→string conversion for TOOL_CHANGE
         self.init_values(self.values)
-        # Restore tool_change from boolean to string TOOL_CHANGE:
-        # True → "M6" (output tool change + skip magic comment)
-        # False → "" (suppress tool change + inject magic comment)
-        # Default is False (suppress) unless user explicitly set it to True
-        if tool_change_bool is not None:
-            # If user didn't explicitly set tool_change, use False as default
-            # (common schema defaults to True, but plasma posts should suppress by default)
-            effective_tool_change = tool_change_bool if user_provided_tool_change else False
-            self.values["TOOL_CHANGE"] = "M6" if effective_tool_change else ""
 
     def init_values(self, values: Values) -> None:
         """Initialize values used throughout the postprocessor."""
+        # Save TOOL_CHANGE before super().init_values() resets it to ""
+        tc = values.get("TOOL_CHANGE")
         super().init_values(values)
 
         values["ENABLE_COOLANT"] = True
@@ -321,12 +295,21 @@ class MonokromPlasma(PostProcessor):
         # Line numbers
         values["LINE_NUMBERS"] = self.values.get("OUTPUT_LINE_NUMBERS", False)
 
+        # Restore TOOL_CHANGE from boolean to string:
+        # True → "M6" (output tool change + skip magic comment)
+        # False → "" (suppress tool change + inject magic comment)
+        if isinstance(tc, bool):
+            values["TOOL_CHANGE"] = "M6" if tc else ""
+        tc = values.get("TOOL_CHANGE")
+        if isinstance(tc, bool):
+            values["TOOL_CHANGE"] = "M6" if tc else ""
+
     def _expand_prefix(self, postables):
         """Build and inject the LinuxCNC-specific preamble."""
         preamble = []
 
         # Units
-        if self.values["OUTPUT_UNITS"] == "inch":
+        if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
             preamble.append("G20 (units: inches)")
         else:
             preamble.append("G21 (units: metric)")
@@ -340,7 +323,7 @@ class MonokromPlasma(PostProcessor):
         preamble.append("M68 E3 Q0 (velocity 100%)")
 
         # Path blending tolerances
-        if self.values["OUTPUT_UNITS"] == "inch":
+        if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
             preamble.append('G64 P0.01 Q0.001 (tracking tolerances: 0.001")')
         else:
             preamble.append("G64 P0.0254 Q0.025 (tracking tolerances: 0.0254mm)")
@@ -353,7 +336,6 @@ class MonokromPlasma(PostProcessor):
         Path.Log.debug("MonokromPlasma: Applying Monokrom-specific transformations")
         self._inject_magic_comment(postables)
         self._inject_torch_control(postables)
-        self._inject_hal_feed(postables)
         self._calculate_statistics(postables)
         self._set_postamble()
 
@@ -391,9 +373,9 @@ class MonokromPlasma(PostProcessor):
         if not result:
             return result
 
-        # Suppress bare commands (command name with no parameter letters)
-        param_letters = set("XYZABCUIVWFPISJQRDH")
-        if all(ch not in param_letters for ch in result):
+        # Suppress blank move commands that are artifacts of parameter stripping
+        # G0 and G1 without parameters should never appear in output
+        if command.Name in ("G0", "G1") and not command.Parameters:
             return None
 
         return result
@@ -458,19 +440,10 @@ class MonokromPlasma(PostProcessor):
                     Path.Log.debug(f"_inject_magic_comment: TC is None for operation {item.Label}")
 
                 # Get material thickness from job
-                material_thickness = 8.0
-                job = getattr(self, "job", None)
-                if job:
-                    if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
-                        material_thickness = float(job.Stock.Thickness)
+                material_thickness = self._get_job_stock_thickness(self._job)
 
                 # Get material name for type detection
-                material_name = "Unknown"
-                if job:
-                    if hasattr(job, "Material") and hasattr(job.Material, "Name"):
-                        material_name = str(job.Material.Name)
-                    elif hasattr(job, "Stock") and hasattr(job.Stock, "Material"):
-                        material_name = str(job.Stock.Material)
+                material_name = self._get_job_material_name(self._job)
 
                 # Convert values to output units
                 if output_units == "inch":
@@ -528,7 +501,8 @@ class MonokromPlasma(PostProcessor):
                     parts.append("mc={}".format(mc))
 
                 if self.values["INCLUDE_NA"]:
-                    parts.append("na={}".format(material_name))
+                    safe_name = material_name.replace(",", "_").replace("(", "").replace(")", "")
+                    parts.append("na={}".format(safe_name))
 
                 magic_text = "(" + ",".join(parts) + ")"
                 magic_cmd = Path.Command(magic_text)
@@ -540,9 +514,6 @@ class MonokromPlasma(PostProcessor):
                 # Prepend magic comment and hal_feed to operation path
                 new_commands = [magic_cmd, hal_feed_cmd] + list(item.Path.Commands)
                 item.Path = Path.Path(new_commands)
-
-                # Only inject once — into the first operation
-                return
 
     def _inject_torch_control(self, postables):
         """Handle torch ignition/extinguishment based on Z-axis movement.
@@ -598,18 +569,12 @@ class MonokromPlasma(PostProcessor):
 
                 item.Path = Path.Path(new_commands)
 
-    def _inject_hal_feed(self, postables):
-        """HAL feed is now injected with the magic comment in _inject_magic_comment."""
-        pass
-
     def _calculate_statistics(self, postables):
         """Calculate cut statistics (pierce count and total cut length).
 
         Tracks pierce events (M3 $0 S1) and linear/arc move distances
         to produce a statistics section at the end of the program.
         """
-        import math as math_module
-
         units_per_mm = self.values["UNITS_PER_MM"]
         output_units = self.values["OUTPUT_UNITS"]
 
@@ -649,7 +614,7 @@ class MonokromPlasma(PostProcessor):
                                 y = y * units_per_mm
                             dx = x - current_x
                             dy = y - current_y
-                            self._cut_length += math_module.sqrt(dx * dx + dy * dy)
+                            self._cut_length += math.sqrt(dx * dx + dy * dy)
                             current_x = x
                             current_y = y
                     elif cmd.Name in ("G2", "G3"):
@@ -665,16 +630,16 @@ class MonokromPlasma(PostProcessor):
                             i = i * units_per_mm
                             j = j * units_per_mm
 
-                        radius = math_module.sqrt(i * i + j * j)
+                        radius = math.sqrt(i * i + j * j)
                         if radius > 0:
                             # Check for full circle (start == end point)
                             dx = x - current_x
                             dy = y - current_y
-                            start_end_dist = math_module.sqrt(dx * dx + dy * dy)
+                            start_end_dist = math.sqrt(dx * dx + dy * dy)
 
                             if start_end_dist < 1e-6:
                                 # Full circle
-                                arc_length = 2.0 * math_module.pi * radius
+                                arc_length = 2.0 * math.pi * radius
                             else:
                                 # Partial arc: angle from geometry
                                 cos_theta = (i * (x - i) + j * (y - j)) / (radius * radius)
@@ -682,20 +647,20 @@ class MonokromPlasma(PostProcessor):
                                     cos_theta = 1.0
                                 elif cos_theta < -1.0:
                                     cos_theta = -1.0
-                                angle = math_module.acos(cos_theta)
+                                angle = math.acos(cos_theta)
                                 arc_length = radius * angle
                                 # For G3 (CCW), if angle seems too small it might be a large arc
                                 # G3 CCW: if the computed angle < π but the vector cross product
                                 # suggests CCW, the actual arc is 2π - angle
-                                if cmd.Name == "G3" and angle < math_module.pi:
+                                if cmd.Name == "G3" and angle < math.pi:
                                     cross = i * dy - j * dx
                                     if cross < 0:
-                                        arc_length = radius * (2.0 * math_module.pi - angle)
+                                        arc_length = radius * (2.0 * math.pi - angle)
                                 # For G2 (CW), if angle seems too small it might be a large arc
-                                elif cmd.Name == "G2" and angle < math_module.pi:
+                                elif cmd.Name == "G2" and angle < math.pi:
                                     cross = i * dy - j * dx
                                     if cross > 0:
-                                        arc_length = radius * (2.0 * math_module.pi - angle)
+                                        arc_length = radius * (2.0 * math.pi - angle)
 
                             self._cut_length += arc_length
 
@@ -748,7 +713,12 @@ class MonokromPlasma(PostProcessor):
         self.values["POSTAMBLE"] = "\n".join(postamble)
 
     def _expand_tool_change(self, postables):
-        """Suppress M6 commands silently — _expand_pre_item() already handles the comment."""
+        """Strip M6 and M06 commands from postable paths when tool changes are suppressed.
+
+        When TOOL_CHANGE is empty (default), M6 commands are removed from the G-code
+        output. The base class _expand_pre_item() adds a '(Tool change suppressed: M6 Tn)'
+        comment before each tool controller item for visibility.
+        """
         if self.values["TOOL_CHANGE"]:
             return  # no suppress needed
 
@@ -768,7 +738,10 @@ class MonokromPlasma(PostProcessor):
 
         FreeCAD defaults to M6 Tx; Monokrom expects Tx M6.
         """
-        tool_num = command.Parameters.get("T", 0)
+        tool_num = command.Parameters.get("T")
+        if tool_num is None:
+            Path.Log.warning("MonokromPlasma: M6 command without tool number")
+            return ""
         return "T{} M6".format(int(tool_num))
 
     def _convert_spindle_command(self, command: Path.Command) -> str:
@@ -805,9 +778,9 @@ class MonokromPlasma(PostProcessor):
         if name_lower in MATERIAL_TYPE_MAP:
             return MATERIAL_TYPE_MAP[name_lower]
 
-        # Partial match - check if any key is contained in the material name
+        # Partial match - check if any key is a whole word in the material name
         for key, code in MATERIAL_TYPE_MAP.items():
-            if key in name_lower:
+            if re.search(rf'\b{re.escape(key)}\b', name_lower):
                 return code
 
         # No match found - return default
@@ -834,6 +807,24 @@ class MonokromPlasma(PostProcessor):
             Path.Log.debug(f"MonokromPlasma: Could not get {height_type}: {e}")
         return default
 
+    def _get_job_stock_thickness(self, job):
+        """Get material thickness from job stock, with fallback."""
+        if job is None:
+            return 8.0
+        if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
+            return float(job.Stock.Thickness)
+        return 8.0
+
+    def _get_job_material_name(self, job):
+        """Get material name from job, checking Material.Name then Stock.Material."""
+        if job is None:
+            return "Unknown"
+        if hasattr(job, "Material") and hasattr(job.Material, "Name"):
+            return str(job.Material.Name)
+        if hasattr(job, "Stock") and hasattr(job.Stock, "Material"):
+            return str(job.Stock.Material)
+        return "Unknown"
+
     def get_sanity_checks(self, job):
         """Monokrom-specific sanity checks."""
         Path.Log.track("MonokromPlasma.get_sanity_checks() called")
@@ -841,9 +832,7 @@ class MonokromPlasma(PostProcessor):
 
         # Check pierce delay vs material thickness
         pierce_delay = self.values.get("PIERCE_DELAY", 300)
-        material_thickness = 8.0
-        if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
-            material_thickness = float(job.Stock.Thickness)
+        material_thickness = self._get_job_stock_thickness(job)
 
         recommended_delay = max(200, int(material_thickness * 50))
         if pierce_delay < recommended_delay:
@@ -855,24 +844,8 @@ class MonokromPlasma(PostProcessor):
                 )
             )
 
-        # Check feed rate reasonableness
-        for op in getattr(job.Operations, "Group", []):
-            feed = getattr(op, "HoriFeed", 0)
-            if feed > 5000:
-                squawks.append(
-                    self._create_squawk(
-                        "CAUTION",
-                        f"High feed rate ({feed}) in operation '{op.Label}' - "
-                        f"verify compatibility with Monokrom/PlasmaC",
-                    )
-                )
-
         # Check material type mapping
-        material_name = "Unknown"
-        if hasattr(job, "Material") and hasattr(job.Material, "Name"):
-            material_name = str(job.Material.Name)
-        elif hasattr(job, "Stock") and hasattr(job.Stock, "Material"):
-            material_name = str(job.Stock.Material)
+        material_name = self._get_job_material_name(job)
 
         if self.values["INCLUDE_MC"]:
             code = self._get_material_type_code(material_name)
@@ -892,22 +865,20 @@ class MonokromPlasma(PostProcessor):
 
     @property
     def tooltip(self):
-        tooltip: str = """
-        This is a postprocessor file for the CAM workbench.
-        It is used to take a pseudo-gcode fragment from a CAM object
-        and output G-code suitable for Monokrom Plasma on LinuxCNC.
-
-        Features:
-        - Magic comment (o=0,...) with cutting parameters per operation
-        - HAL feed rate reference (F#<_hal[plasmac.cut-feed-rate]>)
-        - Torch control (M3 $0 S1 / M5 $0)
-        - Material type detection from FreeCAD material name
-        - Statistics (pierces, cut length)
-        - Metric and inch support
-        - Configurable line numbers
-        - Z-axis suppression for plasma cutting (with operation-level exceptions)
-        """
-        return tooltip
+        return (
+            "This is a postprocessor file for the CAM workbench.\n"
+            "It is used to take a pseudo-gcode fragment from a CAM object\n"
+            "and output G-code suitable for Monokrom Plasma on LinuxCNC.\n\n"
+            "Features:\n"
+            "  - Magic comment (o=0,...) with cutting parameters per operation\n"
+            "  - HAL feed rate reference (F#<_hal[plasmac.cut-feed-rate]>)\n"
+            "  - Torch control (M3 $0 S1 / M5 $0)\n"
+            "  - Material type detection from FreeCAD material name\n"
+            "  - Statistics (pierces, cut length)\n"
+            "  - Metric and inch support\n"
+            "  - Configurable line numbers\n"
+            "  - Z-axis suppression for plasma cutting (with operation-level exceptions)"
+        )
 
 
 # Class aliases for PostProcessorFactory
