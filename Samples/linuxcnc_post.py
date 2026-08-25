@@ -198,8 +198,6 @@ class Linuxcnc(PostProcessor):
         For G84/G74 tapping cycles, check for 'rigid' annotation and convert
         to G33.1 rigid tapping if present. Otherwise use standard conversion.
         """
-        from Path.Post.UtilsParse import format_command_line
-
         # Check if this is a tapping cycle with rigid annotation
         if command.Name in ["G84", "G74"]:
             annotations = command.Annotations
