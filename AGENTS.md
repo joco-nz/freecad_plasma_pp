@@ -32,8 +32,73 @@ CNC plasma postprocessors for FreeCAD CAM and LinuxCNC/PlasmaC.
 
 - Never try to test by running `python3 monokrom_plasma_post.py` directly. Post-Processors must be evaluated against a CAM Job serialisation stream.
 - When verifying structure, use headless Python snippets executing inside FreeCAD's environment to trigger the PathPost engine.
-- To run test scripts: `./Tests/test_post.py` (self-contained with shebang and embedded PYTHONPATH)
 - The FreeCAD environment sets `PYTHONHOME`, `LD_LIBRARY_PATH`, and `QT_QPA_PLATFORM` automatically via `AppRun`.
+
+## Testing Strategy
+
+### Scope
+
+- **Primary target:** `MonokromPlasma` post (`monokrom_plasma_post.py`)
+- **Reference only:** Posts in `Samples/` are reference implementations, not test targets
+
+### Framework
+
+- **pytest** for structured test discovery, fixtures, parametrization
+- **Runner:** `./Tests/run_tests.py` (sets FreeCAD PYTHONPATH, delegates to pytest)
+- **Also runnable:** `pytest Tests/` if PYTHONPATH is pre-configured
+
+### Test Categories
+
+| Category | File | What it validates |
+|----------|------|-------------------|
+| Core loading | `test_monokrom.py` | PostProcessorFactory resolution, `reinitialize()`, `export2()` returns sections |
+| G-code content | `test_monokrom.py` | Magic comment params, HAL feed, torch commands, statistics |
+| Property overrides | `test_monokrom.py` | JSON overrides via `PostProcessorPropertyOverrides` |
+| Magic comment format | `test_magic_comment.py` | Param order, optional params (ca, mc, na), valid ranges |
+| Material mapping | `test_material_map.py` | MATERIAL_TYPE_MAP dict: all 19 entries, 5 codes, case variants |
+| Edge cases | `test_edge_cases.py` | Arc statistics, sanity checks, suppress_z, torch control, multiple ops |
+| Programmatic | `test_programmatic_fixtures.py` | Full circle arc length, partial arcs, G2/G3 direction, single pierce, multi-op stats |
+
+### Fixture Strategy
+
+- **Hand-crafted `.FCStd` files** in `Tests/fixtures/hand_crafted/` — existing test jobs for real-world scenarios
+- **Programmatic fixtures** in `Tests/fixtures/programmatic.py` + `conftest.py` — build minimal jobs via FreeCAD API with pre-built Path.Command objects for precise geometry control (arc length, G2/G3 direction, single pierce)
+
+### Assertion Rules
+
+- **Never** just check "file was produced" — validate G-code content
+- Magic comment params must match job/tool settings exactly
+- HAL feed references must be present: `F#<_hal[plasmac.cut-feed-rate]>`
+- Torch commands: `M3 $0 S1` (start), `M5 $0` (stop)
+- Blank G0/G1 lines must not appear in output
+- Statistics section must be present with correct pierce count and cut length
+
+### Execution
+
+```bash
+# Run all tests
+./Tests/run_tests.py
+
+# Run a specific test
+pytest Tests/test_monokrom.py -v
+
+# Run with coverage
+pytest Tests/ --cov=monokrom_plasma_post
+```
+
+### Gotchas for Test Writers
+
+- All tests must run inside FreeCAD's environment — use the shebang or PYTHONPATH setup
+- FreeCAD objects must be garbage-collected properly between tests (close documents via `App.closeDocument()`)
+- `export2()` returns a list of `(section_name, gcode_string)` tuples
+- Property overrides use JSON — test malformed JSON to verify error handling
+- Arc length tests need precise geometry control — use programmatic fixtures
+- The fixture Job (`test1_23_6.FCStd`) is a `Path::FeaturePython` without `Material` attribute — use `Stock.Material` for material name changes
+
+### Current Test Results
+
+- **46 tests** across **17 test classes** in **5 test files**
+- All passing with both `./Tests/run_tests.py` and the legacy `./Tests/test_post.py` smoke test
 
 ## Architecture
 
@@ -73,8 +138,7 @@ Format: `(o=0,kw=...,ph=...,pd=...,ch=...,fr=...,mt=...,th=...,cv=...,pe=...,jh=
 
 ## Gotchas
 
-- **No tests, no build system, no CI.** These are FreeCAD plugin files. Verification is done by running them inside FreeCAD's CAM workbench.
-- **No README.** The only documentation is in each file's docstring and the `tooltip` property.
+- These are FreeCAD plugin files. The only user-facing documentation is in each file's docstring and the `tooltip` property. See `README.md` for usage.
 - **Parameter order matters.** LinuxCNC doesn't want `K` on XY-plane arcs. `PARAMETER_ORDER` is `"XYZABCIJFSTQRLHDP"` in LinuxCNC and Monokrom posts, and a list in GenericPlasma.
 - **Monokrom preamble/postamble are empty strings** by default — the post builds them in `_expand_prefix()` and `_set_postamble()` instead of using the schema defaults.
 - **Arc length calculation** in `_calculate_statistics()` handles full circles vs partial arcs using cross-product sign for G2/G3 direction. This is non-trivial geometry.

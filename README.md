@@ -20,7 +20,7 @@ The Samples are used to inform the development of the primary PPs. At this point
 | `Samples/LinuxCNC_Monokrom.scpost`  | SheetCam Lua post — produces the same magic-comment format as the FreeCAD Monokrom post                                    |
 | `Samples/single_circle.ngc`         | Sample G-code output                                                                                                       |
 | `Samples/hole_test_sketchbasic.ngc` | Sample G-code output                                                                                                       |
-| `Tests/test_post.py`                | Self-contained test runner (uses FreeCAD environment)                                                                      |
+| `Tests/`                            | pytest test suite — 46 tests across 5 test files                                                                           |
 
 ## Installation
 
@@ -74,10 +74,15 @@ The post auto-detects material type from FreeCAD's material name:
 Tests must run inside FreeCAD's environment:
 
 ```bash
-./Tests/test_post.py
+./Tests/run_tests.py
 ```
 
-The test script embeds the FreeCAD PYTHONPATH and uses the PathPost engine to serialize CAM jobs and verify output.
+The runner sets the FreeCAD PYTHONPATH and delegates to pytest. Tests cover:
+- Post loading and initialization
+- Magic comment format and parameter validation
+- HAL feed references, torch commands, statistics
+- Material type mapping (all 19 entries, 5 codes)
+- Edge cases: arc statistics, suppress_z, sanity checks, multiple operations
 
 ## Development
 
