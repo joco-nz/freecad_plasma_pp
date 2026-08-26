@@ -44,7 +44,7 @@ import FreeCAD
 
 translate = FreeCAD.Qt.translate
 
-DEBUG = False
+DEBUG = True
 if DEBUG:
     Path.Log.setLevel(Path.Log.Level.DEBUG, Path.Log.thisModule())
     Path.Log.trackModule(Path.Log.thisModule())
@@ -98,6 +98,27 @@ class MonokromPlasma(PostProcessor):
     def get_common_property_schema(cls):
         """Override common properties with Monokrom-specific defaults."""
         common_props = copy.deepcopy(super().get_common_property_schema())
+        # Standard setup
+        preamble = []
+        preamble.append(";")
+        preamble.append(";begin pre-amble")
+        preamble.append("G40 (cutter compensation: off)")
+        preamble.append("G90 (distance mode: absolute)")
+        preamble.append("M52 P1 (adaptive feed: on)")
+        preamble.append("M65 P2 (enable THC)")
+        preamble.append("M65 P3 (enable torch)")
+        preamble.append("M68 E3 Q0 (velocity 100%)")
+
+        postamble = []
+        postamble.append(";")
+        postamble.append(";begin post-amble")
+        # Standard teardown
+        postamble.append("G40 (cutter compensation: off)")
+        postamble.append("G90 (distance mode: absolute)")
+        postamble.append("M65 P2 (enable THC)")
+        postamble.append("M65 P3 (enable torch)")
+        postamble.append("M68 E3 Q0 (velocity 100%)")
+        postamble.append("M5 $-1 (backup stop)")
 
         for prop in common_props:
             if prop["name"] == "file_extension":
@@ -105,9 +126,9 @@ class MonokromPlasma(PostProcessor):
             elif prop["name"] == "supports_tool_radius_compensation":
                 prop["default"] = True
             elif prop["name"] == "preamble":
-                prop["default"] = ""
+                prop["default"] = "\n".join(preamble)
             elif prop["name"] == "postamble":
-                prop["default"] = ""
+                prop["default"] = "\n".join(postamble)
             elif prop["name"] == "safetyblock":
                 prop["default"] = "G40 G49 G80"
 
@@ -272,11 +293,25 @@ class MonokromPlasma(PostProcessor):
 
     def init_values(self, values: Values) -> None:
         """Initialize values used throughout the postprocessor."""
+        Path.Log.debug("--- init_values ---")
         # Save TOOL_CHANGE before super().init_values() resets it to ""
         tc = values.get("TOOL_CHANGE")
+        saved_preamble = values.get("PREAMBLE")
+        saved_postamble = values.get("POSTAMBLE")
+        saved_safetyblock = values.get("SAFETYBLOCK")
+        
+        # Path.Log.debug(f"TOOL_CHANGE value tc={tc} : before super.init_values call")
+        # Path.Log.debug(f"pre super PREAMBLE = {values.get('PREAMBLE')}")
         super().init_values(values)
-
-        values["ENABLE_COOLANT"] = True
+        Path.Log.debug(f"post super PREAMBLE = {values.get('PREAMBLE')}")
+        
+        if saved_preamble is not None:
+            values["PREAMBLE"] = saved_preamble
+        if saved_postamble is not None:
+            values["POSTAMBLE"] = saved_postamble
+        if saved_safetyblock is not None:
+            values["SAFETYBLOCK"] = saved_safetyblock
+        
         values["POSTPROCESSOR_FILE_NAME"] = __name__
 
         # Parameter order for G-code output
@@ -306,6 +341,7 @@ class MonokromPlasma(PostProcessor):
 
     def _expand_prefix(self, postables):
         """Build and inject the LinuxCNC-specific preamble."""
+        Path.Log.debug("--- _expand_prefix ---")
         preamble = []
 
         # Units
@@ -314,21 +350,19 @@ class MonokromPlasma(PostProcessor):
         else:
             preamble.append("G21 (units: metric)")
 
-        # Standard setup
-        preamble.append("G40 (cutter compensation: off)")
-        preamble.append("G90 (distance mode: absolute)")
-        preamble.append("M52 P1 (adaptive feed: on)")
-        preamble.append("M65 P2 (enable THC)")
-        preamble.append("M65 P3 (enable torch)")
-        preamble.append("M68 E3 Q0 (velocity 100%)")
-
         # Path blending tolerances
         if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
             preamble.append('G64 P0.01 Q0.001 (tracking tolerances: 0.001")')
         else:
             preamble.append("G64 P0.0254 Q0.025 (tracking tolerances: 0.0254mm)")
 
-        self.values["PREAMBLE"] = "\n".join(preamble)
+        if self.values["PREAMBLE"] is None:
+            Path.Log.debug("value PREAMBLE was NONE")
+            self.values["PREAMBLE"] = ""
+
+        Path.Log.debug(f"--- PREAMBLE = {self.values['PREAMBLE']}")
+
+        self.values["PREAMBLE"] += "\n".join(preamble)
         super()._expand_prefix(postables)
 
     def _expand_postprocessor_commands(self, postables):
@@ -669,22 +703,11 @@ class MonokromPlasma(PostProcessor):
 
     def _set_postamble(self):
         """Build and set the LinuxCNC-specific postamble with statistics."""
+        Path.Log.debug("--- _set_postamble ---")
         units_per_mm = self.values["UNITS_PER_MM"]
         output_units = self.values["OUTPUT_UNITS"]
 
         postamble = []
-
-        # End of material setup markers
-        postamble.append(";")
-        postamble.append(";begin post-amble")
-
-        # Standard teardown
-        postamble.append("G40 (cutter compensation: off)")
-        postamble.append("G90 (distance mode: absolute)")
-        postamble.append("M65 P2 (enable THC)")
-        postamble.append("M65 P3 (enable torch)")
-        postamble.append("M68 E3 Q0 (velocity 100%)")
-        postamble.append("M5 $-1 (backup stop)")
 
         # Statistics
         postamble.append(";")
@@ -709,8 +732,10 @@ class MonokromPlasma(PostProcessor):
 
         # Program end
         postamble.append("M30 (end program)")
+        
+        Path.Log.debug(f"--- POSTAMBLE = {self.values['POSTAMBLE']}")
 
-        self.values["POSTAMBLE"] = "\n".join(postamble)
+        self.values["POSTAMBLE"] += "\n".join(postamble)
 
     def _expand_tool_change(self, postables):
         """Strip M6 and M06 commands from postable paths when tool changes are suppressed.
