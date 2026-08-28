@@ -10,6 +10,7 @@ Tests:
 import re
 
 import pytest
+from Path.Post.Processor import PostProcessorFactory
 
 
 class TestArcStatistics:
@@ -120,6 +121,43 @@ class TestSuppressZ:
                 f"{op.Label} should not be Z-suppressed when SUPPRESS_Z is False"
             )
 
+    def test_z_params_appear_when_suppress_disabled(self, load_job):
+        """When SUPPRESS_Z=False, Z parameters appear in G-code output."""
+        from Path.Post.Processor import PostProcessorFactory
+        import json
+
+        load_job.PostProcessorArgs = "--no-show-editor"
+        overrides = json.loads(load_job.PostProcessorPropertyOverrides or "{}")
+        overrides["suppress_z"] = False
+        load_job.PostProcessorPropertyOverrides = json.dumps(overrides)
+
+        post = PostProcessorFactory.get_post_processor(load_job, "monokrom_plasma")
+        sections = post.export2()
+        gcode = "\n".join(text for _, text in sections)
+        z_in_moves = re.findall(r"G[0123]\s+[^M\n]*Z[-\d.]", gcode)
+        assert len(z_in_moves) > 0, (
+            f"Z-axis parameters missing from output when SUPPRESS_Z=False: {z_in_moves}"
+        )
+
+    def test_z_params_from_exception_op_when_suppress_enabled(self, load_job):
+        """When SUPPRESS_Z=True with exceptions, Z appears only from exception operations."""
+        from Path.Post.Processor import PostProcessorFactory
+        import json
+
+        load_job.PostProcessorArgs = "--no-show-editor"
+        overrides = json.loads(load_job.PostProcessorPropertyOverrides or "{}")
+        overrides["suppress_z"] = True
+        overrides["suppress_z_exceptions"] = "Holes"
+        load_job.PostProcessorPropertyOverrides = json.dumps(overrides)
+
+        post = PostProcessorFactory.get_post_processor(load_job, "monokrom_plasma")
+        sections = post.export2()
+        gcode = "\n".join(text for _, text in sections)
+        z_in_moves = re.findall(r"G[0123]\s+[^M\n]*Z[-\d.]", gcode)
+        assert len(z_in_moves) > 0, (
+            f"Z-axis parameters missing from exception operations: {z_in_moves}"
+        )
+
 
 class TestMultipleOperations:
     """Test multiple operations with separate magic comments."""
@@ -155,6 +193,23 @@ class TestMultipleOperations:
 
 class TestTorchControlEdgeCases:
     """Test torch control edge cases."""
+
+    def test_torch_ignites_on_first_z_move(self, single_z_plunge_job):
+        """Verify M3 is injected even when _last_z was just initialized (first Z move).
+
+        Regression test for the bug where _last_z was None at the start of each
+        operation, causing the torch ignition condition to never fire on the first
+        Z move.
+        """
+        job, profile, tc, tool = single_z_plunge_job
+        post = PostProcessorFactory.get_post_processor(job, "monokrom_plasma")
+        post.reinitialize()
+        sections = post.export2()
+        gcode = "\n".join(text for _, text in sections)
+        m3_count = len(re.findall(r"M3\s+\$0\s+S1", gcode))
+        assert m3_count == 1, (
+            f"Expected exactly 1 M3 ignite on first Z move, got {m3_count}"
+        )
 
     def test_torch_ignites_before_cut_moves(self, post_gcode):
         """M3 torch ignite comes before the first cutting move (G1) in each operation."""

@@ -371,6 +371,48 @@ def build_single_pierce_no_cut_job(doc, name="SinglePierceNoCut",
     return job, profile, tc, tool
 
 
+def build_single_z_plunge_job(doc, name="SingleZPlunge",
+                               pierce_height=10.0, cut_height=10.0,
+                               feed_rate=15.0, tool_diameter=1.4,
+                               overrides=None):
+    """Build a job with a single Z plunge and one cutting move.
+
+    Tests torch ignition on the first Z move (the bug where _last_z was None).
+
+    Args:
+        doc: FreeCAD document
+        name: Job name
+        pierce_height: Z height for pierse
+        cut_height: Z height for cut
+        feed_rate: feed rate in mm/s
+        tool_diameter: tool diameter (kerf)
+        overrides: postprocessor property overrides
+
+    Returns:
+        (job, profile, tc, tool) tuple
+    """
+    defaults = {"tool_change": False, "suppress_z": False}
+    if overrides:
+        defaults.update(overrides)
+    job, tc, tool = build_job(doc, name, defaults)
+
+    cmds = [
+        make_comment_command("Single Z Plunge Torch Test"),
+        make_rapid_command(z=15.0),
+        make_rapid_command(x=0.0, y=0.0),
+        make_linear_command(f=16.667, z=pierce_height),
+        make_linear_command(x=50.0, z=cut_height, f=feed_rate),
+        make_rapid_command(z=15.0),
+        make_end_command(),
+    ]
+
+    profile = build_profile(doc, "SingleZPlunge", cmds, job, tc,
+                            final_depth=cut_height, start_depth=pierce_height)
+    job.Operations.Group = [profile]
+
+    return job, profile, tc, tool
+
+
 def build_multi_arc_statistics_job(doc, name="MultiArcStats",
                                    pierce_height=10.0, cut_height=10.0,
                                    feed_rate=15.0, tool_diameter=1.4,

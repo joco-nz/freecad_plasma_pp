@@ -87,12 +87,71 @@ class TestStatistics:
         assert_statistics(post_gcode)
 
 
+class TestPostamble:
+    """Test postamble content including M159 reset command."""
+
+    def test_m159_reset_present(self, post_gcode):
+        """M159 pierce mode reset is emitted in postamble."""
+        assert "M159 P601 Q0" in post_gcode, (
+            "M159 pierce mode reset not found in output"
+        )
+
+
 class TestBlankMoves:
     """Test that blank G0/G1 lines are suppressed."""
 
     def test_no_blank_g0_g1(self, post_gcode):
         """No bare G0 or G1 lines (with no parameters) in output."""
         assert_no_blank_moves(post_gcode)
+
+
+class TestImperialUnits:
+    """Test imperial unit output in magic comment and statistics."""
+
+    def test_imperial_magic_comment_params(self, imperial_post_gcode):
+        """Magic comment params are divided by 25.4 in imperial mode."""
+        import re
+
+        match = re.search(r"\(o=0([^\)]*)\)", imperial_post_gcode)
+        assert match is not None
+        params = dict(
+            p.split("=", 1)
+            for p in match.group(1).split(",")
+            if "=" in p
+        )
+        # kerf=1.5mm → 0.05906 in
+        assert float(params["kw"]) == pytest.approx(1.5 / 25.4, rel=1e-2)
+        # pierce_height=10mm → 0.3937 in
+        assert float(params["ph"]) == pytest.approx(10.0 / 25.4, rel=1e-2)
+        # feed_rate=900mm/min → 35.433 in/min
+        assert float(params["fr"]) == pytest.approx(900.0 / 25.4, rel=1e-2)
+
+    def test_imperial_statistics_display(self, imperial_post_gcode):
+        """Statistics shows inch suffix, not mm."""
+        import re
+
+        stats_section = imperial_post_gcode.split("statistics")[1]
+        assert '"' in stats_section
+        assert "mm" not in stats_section
+
+    def test_imperial_precision(self, imperial_post_gcode):
+        """Imperial params use 4 decimal places (PRECISION=4)."""
+        import re
+
+        match = re.search(r"\(o=0([^\)]*)\)", imperial_post_gcode)
+        assert match is not None
+        params_str = match.group(1)
+        params = dict(
+            p.split("=", 1)
+            for p in params_str.split(",")
+            if "=" in p and p != "o=0"
+        )
+        for param in ["kw", "ph", "pd", "ch", "fr", "mt"]:
+            value = params[param]
+            decimals = len(value.split(".")[1])
+            assert decimals == 4, (
+                f"Param {param}={value} has {decimals} decimals, expected 4"
+            )
 
 
 class TestToolChangeOverride:

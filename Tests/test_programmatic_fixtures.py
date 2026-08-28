@@ -67,11 +67,10 @@ class TestPartialArc:
         match = re.search(r"Length = ([\d.]+)mm", gcode)
         assert match is not None, "Cut length not found in statistics"
         length = float(match.group(1))
-        # G-code I/J can only describe arcs up to 180 degrees;
-        # the post calculates based on the actual arc geometry
+        # 270 degree arc of radius 10: 3/4 * 2*pi*10 = 47.124
         assert length > 0, f"Expected positive arc length, got {length}"
-        assert abs(length - 31.416) < 0.5, (
-            f"Expected arc length ~31.416, got {length:.3f}"
+        assert abs(length - 47.124) < 0.5, (
+            f"Expected arc length ~47.124, got {length:.3f}"
         )
 
     def test_partial_arc_has_g3(self, full_circle_arc_job):
@@ -120,6 +119,157 @@ class TestPartialArc:
         assert cut_match is not None
         assert int(pierce_match.group(1)) == 1
         assert int(cut_match.group(1)) == 1
+
+
+class TestOffOriginPartialArc:
+    """Test partial arc length calculation for arcs starting at non-origin points."""
+
+    def test_arc_length_off_origin_90deg(self):
+        """Build a partial arc starting at (5,5) going to (-5,5) with center at (0,0).
+
+        This is a 90-degree CCW arc with radius = sqrt(50) ≈ 7.071.
+        Expected arc length = r * θ = sqrt(50) * π/2 ≈ 11.107.
+
+        The arc uses I=-5, J=-5 (center offset from start point).
+        This tests that the dot product uses the correct chord vector
+        (X - X₀ - I, Y - Y₀ - J) instead of (X - I, Y - J).
+        """
+        import FreeCAD as App
+        import Part
+        import Path
+        from Path.Main import Job as JobModule
+        from Path.Main.Job import PathToolController
+        from Path.Op.Profile import Create as ProfileCreate
+        import json
+
+        doc = App.newDocument("OffOriginArcTest")
+        box = Part.makeBox(100, 100, 10)
+        doc.addObject("Part::Box", "Base")
+        doc.Base.Shape = box
+        doc.recompute()
+
+        job = JobModule.Create("OffOriginArc", [doc.Base])
+        job.Machine = "Origarmi Plasma"
+        job.PostProcessorPropertyOverrides = json.dumps({
+            "tool_change": False,
+            "suppress_z": True,
+        })
+
+        tc = PathToolController.Create("TC: 1.4mm Plasma", toolNumber=1)
+        tc.HorizFeed = 15.0
+        tc.Tool.Diameter = 1.4
+
+        # Arc from (5,5) to (-5,5) CCW with center at (0,0)
+        # Start: (5, 5), End: (-5, 5), Center: (0, 0)
+        # I = -5, J = -5
+        sx, sy = 5.0, 5.0
+        ex, ey = -5.0, 5.0
+        cmds = [
+            Path.Command("(Off-Origin 90deg Arc)"),
+            Path.Command("G0 Z15.0"),
+            Path.Command(f"G0 X{sx:.6f} Y{sy:.6f}"),
+            Path.Command("G1 F16.667 Z10.0"),
+            Path.Command(f"G1 X{sx:.6f} Y{sy:.6f} F15.000"),
+            Path.Command(f"G3 X{ex:.6f} Y{ey:.6f} I{-sx:.6f} J{-sy:.6f} F15.000"),
+            Path.Command("G0 Z15.0"),
+            Path.Command("G0 F0"),
+        ]
+
+        profile = ProfileCreate("OffOriginArc", parentJob=job)
+        profile.ToolController = tc
+        profile.FinalDepth = 10.0
+        profile.StartDepth = 10.0
+        profile.Path = Path.Path(cmds)
+        job.Operations.Group = [profile]
+
+        job.PostProcessorArgs = "--no-show-editor"
+
+        from Path.Post.Processor import PostProcessorFactory
+
+        post = PostProcessorFactory.get_post_processor(job, "monokrom_plasma")
+        post.reinitialize()
+        sections = post.export2()
+        gcode = "\n".join(text for _, text in sections)
+
+        match = re.search(r"Length = ([\d.]+)mm", gcode)
+        assert match is not None, "Cut length not found in statistics"
+        length = float(match.group(1))
+
+        expected = math.sqrt(50.0) * math.pi / 2.0
+        assert abs(length - expected) < 0.01, (
+            f"Expected arc length ~{expected:.4f} (90° of r={math.sqrt(50):.4f}), "
+            f"got {length:.4f}"
+        )
+
+    def test_arc_length_off_origin_180deg(self):
+        """Build a 180-degree partial arc starting at (3, 4) going to (-3, -4).
+
+        Center at (0, 0), radius = 5.
+        Expected arc length = 5 * π ≈ 15.708.
+        """
+        import FreeCAD as App
+        import Part
+        import Path
+        from Path.Main import Job as JobModule
+        from Path.Main.Job import PathToolController
+        from Path.Op.Profile import Create as ProfileCreate
+        import json
+
+        doc = App.newDocument("OffOrigin180Test")
+        box = Part.makeBox(100, 100, 10)
+        doc.addObject("Part::Box", "Base")
+        doc.Base.Shape = box
+        doc.recompute()
+
+        job = JobModule.Create("OffOrigin180", [doc.Base])
+        job.Machine = "Origarmi Plasma"
+        job.PostProcessorPropertyOverrides = json.dumps({
+            "tool_change": False,
+            "suppress_z": True,
+        })
+
+        tc = PathToolController.Create("TC: 1.4mm Plasma", toolNumber=1)
+        tc.HorizFeed = 15.0
+        tc.Tool.Diameter = 1.4
+
+        sx, sy = 3.0, 4.0
+        ex, ey = -3.0, -4.0
+        cmds = [
+            Path.Command("(Off-Origin 180deg Arc)"),
+            Path.Command("G0 Z15.0"),
+            Path.Command(f"G0 X{sx:.6f} Y{sy:.6f}"),
+            Path.Command("G1 F16.667 Z10.0"),
+            Path.Command(f"G1 X{sx:.6f} Y{sy:.6f} F15.000"),
+            Path.Command(f"G3 X{ex:.6f} Y{ey:.6f} I{-sx:.6f} J{-sy:.6f} F15.000"),
+            Path.Command("G0 Z15.0"),
+            Path.Command("G0 F0"),
+        ]
+
+        profile = ProfileCreate("OffOrigin180", parentJob=job)
+        profile.ToolController = tc
+        profile.FinalDepth = 10.0
+        profile.StartDepth = 10.0
+        profile.Path = Path.Path(cmds)
+        job.Operations.Group = [profile]
+
+        job.PostProcessorArgs = "--no-show-editor"
+
+        from Path.Post.Processor import PostProcessorFactory
+
+        post = PostProcessorFactory.get_post_processor(job, "monokrom_plasma")
+        post.reinitialize()
+        sections = post.export2()
+        gcode = "\n".join(text for _, text in sections)
+
+        match = re.search(r"Length = ([\d.]+)mm", gcode)
+        assert match is not None, "Cut length not found in statistics"
+        length = float(match.group(1))
+
+        expected = 5.0 * math.pi
+        assert abs(length - expected) < 0.01, (
+            f"Expected arc length ~{expected:.4f} (180° of r=5), "
+            f"got {length:.4f}"
+        )
 
 
 class TestG2G3Arcs:

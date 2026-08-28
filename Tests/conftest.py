@@ -174,6 +174,49 @@ def multi_arc_statistics_job():
 
 
 @pytest.fixture
+def imperial_post_gcode(load_job):
+    """Run export2() with OUTPUT_UNITS set to imperial."""
+    from Machine.models.machine import OutputUnits
+    from Path.Post.Processor import PostProcessorFactory
+
+    # Override the job's property overrides to include imperial units
+    import json
+    overrides = json.loads(load_job.PostProcessorPropertyOverrides or "{}")
+    overrides["suppress_z"] = False
+    load_job.PostProcessorPropertyOverrides = json.dumps(overrides)
+
+    post = PostProcessorFactory.get_post_processor(load_job, "monokrom_plasma")
+    assert post is not None
+    assert not hasattr(post, "Error")
+
+    # Override units before reinitialize so init_values picks them up
+    post._units = "Imperial"
+    post.values["OUTPUT_UNITS"] = OutputUnits.IMPERIAL
+    post.values["UNITS_PER_MM"] = 25.4
+    post.values["PRECISION"] = 4
+
+    post.reinitialize()
+    load_job.PostProcessorArgs = "--no-show-editor"
+    sections = post.export2()
+    gcode = "\n".join(text for _, text in sections)
+    return gcode
+
+
+@pytest.fixture
+def single_z_plunge_job():
+    """Job with a single Z plunge and one cutting move.
+
+    Tests torch ignition on the first Z move (bug where _last_z was None).
+    """
+    from fixtures.programmatic import build_single_z_plunge_job
+
+    doc = App.newDocument("SingleZPlungeTest")
+    job, profile, tc, tool = build_single_z_plunge_job(doc, "SingleZPlunge")
+    job.PostProcessorArgs = "--no-show-editor"
+    return job, profile, tc, tool
+
+
+@pytest.fixture
 def programmatic_monokrom_post(full_circle_arc_job):
     """Load and reinitialize the MonokromPlasma post for a programmatic job."""
     job, profile, tc, tool = full_circle_arc_job

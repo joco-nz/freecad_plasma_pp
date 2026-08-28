@@ -130,7 +130,7 @@ class MonokromPlasma(PostProcessor):
             elif prop["name"] == "postamble":
                 prop["default"] = "\n".join(postamble)
             elif prop["name"] == "safetyblock":
-                prop["default"] = "G40 G49 G80"
+                prop["default"] = ""
 
         return common_props
 
@@ -224,7 +224,7 @@ class MonokromPlasma(PostProcessor):
                 "type": "bool",
                 "runtime": True,
                 "label": translate("CAM", "Suppress Z-axis Output"),
-                "default": False,
+                "default": True,
                 "help": translate(
                     "CAM",
                     "When True, Z-axis parameters are stripped from all G-code output. "
@@ -299,6 +299,7 @@ class MonokromPlasma(PostProcessor):
         saved_preamble = values.get("PREAMBLE")
         saved_postamble = values.get("POSTAMBLE")
         saved_safetyblock = values.get("SAFETYBLOCK")
+        saved_machine_name = values.get("MACHINE_NAME")
         
         # Path.Log.debug(f"TOOL_CHANGE value tc={tc} : before super.init_values call")
         # Path.Log.debug(f"pre super PREAMBLE = {values.get('PREAMBLE')}")
@@ -311,6 +312,8 @@ class MonokromPlasma(PostProcessor):
             values["POSTAMBLE"] = saved_postamble
         if saved_safetyblock is not None:
             values["SAFETYBLOCK"] = saved_safetyblock
+        if saved_machine_name is not None:
+            values["MACHINE_NAME"] = saved_machine_name
         
         values["POSTPROCESSOR_FILE_NAME"] = __name__
 
@@ -333,9 +336,6 @@ class MonokromPlasma(PostProcessor):
         # Restore TOOL_CHANGE from boolean to string:
         # True → "M6" (output tool change + skip magic comment)
         # False → "" (suppress tool change + inject magic comment)
-        if isinstance(tc, bool):
-            values["TOOL_CHANGE"] = "M6" if tc else ""
-        tc = values.get("TOOL_CHANGE")
         if isinstance(tc, bool):
             values["TOOL_CHANGE"] = "M6" if tc else ""
 
@@ -426,8 +426,6 @@ class MonokromPlasma(PostProcessor):
 
         precision = self.values["PRECISION"]
         units_per_mm = self.values["UNITS_PER_MM"]
-        output_units = self.values["OUTPUT_UNITS"]
-
         for section_name, sublist in postables:
             for item in sublist:
                 if not hasattr(item, "Path") or not item.Path:
@@ -480,7 +478,7 @@ class MonokromPlasma(PostProcessor):
                 material_name = self._get_job_material_name(self._job)
 
                 # Convert values to output units
-                if output_units == "inch":
+                if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                     kw = kerf / units_per_mm
                     ph = pierce_height / units_per_mm
                     ch = cut_height / units_per_mm
@@ -567,7 +565,7 @@ class MonokromPlasma(PostProcessor):
                 # Reset state for each operation
                 new_commands = []
                 self._torch_active = False
-                self._last_z = None
+                self._last_z = cut_height + 5.0
 
                 for cmd in item.Path.Commands:
                     # Skip magic comment commands (they have no name)
@@ -610,8 +608,6 @@ class MonokromPlasma(PostProcessor):
         to produce a statistics section at the end of the program.
         """
         units_per_mm = self.values["UNITS_PER_MM"]
-        output_units = self.values["OUTPUT_UNITS"]
-
         self._pierce_count = 0
         self._cut_length = 0.0
         current_x = 0.0
@@ -633,7 +629,7 @@ class MonokromPlasma(PostProcessor):
                         # Rapid moves not counted in cut length
                         x = cmd.Parameters.get("X", current_x)
                         y = cmd.Parameters.get("Y", current_y)
-                        if output_units == "inch":
+                        if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                             x = x * units_per_mm
                             y = y * units_per_mm
                         current_x = x
@@ -643,7 +639,7 @@ class MonokromPlasma(PostProcessor):
                         if cutting:
                             x = cmd.Parameters.get("X", current_x)
                             y = cmd.Parameters.get("Y", current_y)
-                            if output_units == "inch":
+                            if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                                 x = x * units_per_mm
                                 y = y * units_per_mm
                             dx = x - current_x
@@ -658,7 +654,7 @@ class MonokromPlasma(PostProcessor):
                         i = cmd.Parameters.get("I", 0)
                         j = cmd.Parameters.get("J", 0)
 
-                        if output_units == "inch":
+                        if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                             x = x * units_per_mm
                             y = y * units_per_mm
                             i = i * units_per_mm
@@ -676,7 +672,7 @@ class MonokromPlasma(PostProcessor):
                                 arc_length = 2.0 * math.pi * radius
                             else:
                                 # Partial arc: angle from geometry
-                                cos_theta = (i * (x - i) + j * (y - j)) / (radius * radius)
+                                cos_theta = (i * (current_x + i - x) + j * (current_y + j - y)) / (radius * radius)
                                 if cos_theta > 1.0:
                                     cos_theta = 1.0
                                 elif cos_theta < -1.0:
@@ -684,15 +680,15 @@ class MonokromPlasma(PostProcessor):
                                 angle = math.acos(cos_theta)
                                 arc_length = radius * angle
                                 # For G3 (CCW), if angle seems too small it might be a large arc
-                                # G3 CCW: if the computed angle < π but the vector cross product
-                                # suggests CCW, the actual arc is 2π - angle
+                                # Use cross product of radius vectors from center to start/end
+                                # to determine arc direction
                                 if cmd.Name == "G3" and angle < math.pi:
-                                    cross = i * dy - j * dx
+                                    cross = j * (x - current_x - i) - i * (y - current_y - j)
                                     if cross < 0:
                                         arc_length = radius * (2.0 * math.pi - angle)
                                 # For G2 (CW), if angle seems too small it might be a large arc
                                 elif cmd.Name == "G2" and angle < math.pi:
-                                    cross = i * dy - j * dx
+                                    cross = j * (x - current_x - i) - i * (y - current_y - j)
                                     if cross > 0:
                                         arc_length = radius * (2.0 * math.pi - angle)
 
@@ -705,16 +701,15 @@ class MonokromPlasma(PostProcessor):
         """Build and set the LinuxCNC-specific postamble with statistics."""
         Path.Log.debug("--- _set_postamble ---")
         units_per_mm = self.values["UNITS_PER_MM"]
-        output_units = self.values["OUTPUT_UNITS"]
-
         postamble = []
 
         # Statistics
         postamble.append(";")
+        postamble.append("M159 P601 Q0 (Reset pierce mode to normal)")
         postamble.append(";begin statistics")
         if self._pierce_count > 0:
             postamble.append("\n ;Pierces = {}".format(self._pierce_count))
-            if output_units == "inch":
+            if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                 cut_len_inch = self._cut_length / units_per_mm
                 postamble.append(
                     "\n ;   Cuts = {},    Length = {:.2f}\"".format(
