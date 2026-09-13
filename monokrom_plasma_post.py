@@ -27,8 +27,34 @@
 Monokrom Plasma Post Processor for FreeCAD CAM
 Generates G-code compatible with Monokrom Plasma on LinuxCNC.
 
-Outputs the Monokrom 'magic comment' (o=0,...) containing cutting parameters,
-HAL feed rate references, and LinuxCNC-specific commands.
+Outputs the Monokrom 'magic comment' (o=0,...) containing cutting parameters
+once per job, HAL feed rate references, and LinuxCNC-specific commands.
+
+Plasma VarSet Fallback
+----------------------
+When operation-level values (StartDepth, FinalDepth) are 0 or unset, and
+tool-level values (diameter) are unavailable, the post processor falls back
+to a document-level App::VarSet object.
+
+VarSet identification:
+  - Must be an App::VarSet document object
+  - Its Label property must be set to "Plasma" (internal Name can be anything)
+  - Must be a direct child of the document containing the Job (same level as the Job)
+
+Plasma VarSet variables (all plain floats):
+  PierceHeight      - pierce height (fallback for StartDepth)
+  CutHeight         - cut height   (fallback for FinalDepth)
+  KerfWidth         - kerf width   (fallback for tool diameter)
+  MaterialThickness - material thickness (fallback for job stock thickness)
+
+Fallback order for each value:
+  1. Operation property (item.StartDepth / item.FinalDepth)
+  2. Operation's Base property (item.Base.StartDepth / item.Base.FinalDepth)
+  3. Operation's proxy (item.Proxy.StartDepth / item.Proxy.FinalDepth)
+  4. Plasma VarSet variable (PierceHeight / CutHeight / KerfWidth / MaterialThickness)
+  5. Hardcoded default value
+
+Values of 0 or negative are treated as "not set" and trigger the fallback chain.
 """
 
 from typing import Any, Dict
@@ -57,27 +83,39 @@ Values = Dict[str, Any]
 
 POST_TYPE = "machine"
 
+# Sanity check: recommended pierce delay calculation constants
+# Derived from analysis of Monokrom process database (master-seed-source.csv).
+# Higher amperage = shorter pierce delay (inverse relationship).
+# Formula: max(floor, base_ms_per_mm * thickness / (amps / reference_amps))
+# Where amps is capped at max_amps to prevent unrealistic values.
+# These tuned values align with generic_plasma_post (70ms/mm baseline)
+# while accounting for the inverse amperage scaling observed in real data.
+PIERCE_DELAY_REFERENCE_AMPS = 60    # Reference amperage for the formula
+PIERCE_DELAY_BASE_MS_PER_MM = 70    # Base delay at reference amperage (ms/mm)
+PIERCE_DELAY_MIN_MS = 200           # Absolute minimum recommended delay (ms)
+PIERCE_DELAY_MAX_AMPS = 200         # Cap amperage to prevent unrealistic scaling
+
 # Mapping of FreeCAD material names to Monokrom material type codes
 MATERIAL_TYPE_MAP = {
-    "steel": "ms",
-    "mild steel": "ms",
-    "carbon steel": "ms",
-    "low carbon steel": "ms",
-    "structural steel": "ms",
-    "hot rolled steel": "ms",
-    "stainless": "ss",
-    "stainless steel": "ss",
     "304": "ss",
-    "316": "ss",
     "304l": "ss",
+    "316": "ss",
     "316l": "ss",
+    "5052": "al",
+    "6061": "al",
     "aluminium": "al",
     "aluminum": "al",
     "aluminum alloy": "al",
-    "5052": "al",
-    "6061": "al",
-    "copper": "cp",
     "brass": "br",
+    "carbon steel": "ms",
+    "copper": "cp",
+    "hot rolled steel": "ms",
+    "low carbon steel": "ms",
+    "mild steel": "ms",
+    "steel": "ms",
+    "stainless": "ss",
+    "stainless steel": "ss",
+    "structural steel": "ms",
 }
 
 
@@ -86,7 +124,7 @@ class MonokromPlasma(PostProcessor):
     Post processor for Monokrom Plasma on LinuxCNC.
 
     Generates G-code with:
-    - Magic comment (o=0,...) with cutting parameters per operation
+    - Magic comment (o=0,...) with cutting parameters once per job
     - HAL feed rate reference: F#<_hal[plasmac.cut-feed-rate]>
     - Torch control (M3 $0 S1 / M5 $0)
     - Material type detection from FreeCAD material name
@@ -415,7 +453,7 @@ class MonokromPlasma(PostProcessor):
         return result
 
     def _inject_magic_comment(self, postables):
-        """Inject the Monokrom magic comment (o=0,...) before each operation.
+        """Inject the Monokrom magic comment (o=0,...) once before the first operation.
 
         If TOOL_CHANGE is enabled (actual M6 commands are output), the magic
         comment is skipped — Monokrom derives parameters from the tool number
@@ -426,14 +464,19 @@ class MonokromPlasma(PostProcessor):
 
         precision = self.values["PRECISION"]
         units_per_mm = self.values["UNITS_PER_MM"]
+        first_op_seen = False
         for section_name, sublist in postables:
             for item in sublist:
+                if first_op_seen:
+                    continue
                 if not hasattr(item, "Path") or not item.Path:
                     continue
 
                 # Only inject into operations, not fixtures or tool controllers
                 if getattr(item, "item_type", None) != "operation":
                     continue
+
+                first_op_seen = True
 
                 # Get operation heights
                 pierce_height = self._get_operation_height(item, "StartDepth", 3.5)
@@ -457,6 +500,9 @@ class MonokromPlasma(PostProcessor):
                     cut_amps = None
                     pj_height = None
                     pj_delay = None
+
+                # Fallback: document-level Plasma VarSet for kerf width
+                kerf = self._get_plasma_varset_value("KerfWidth", kerf)
 
                 # Get feed rate from tool controller (HorizFeed is stored in mm/s, convert to mm/min)
                 tc = getattr(item, "ToolController", None)
@@ -708,17 +754,17 @@ class MonokromPlasma(PostProcessor):
         postamble.append("M159 P601 Q0 (Reset pierce mode to normal)")
         postamble.append(";begin statistics")
         if self._pierce_count > 0:
-            postamble.append("\n ;Pierces = {}".format(self._pierce_count))
+            postamble.append(" ;Pierces = {}".format(self._pierce_count))
             if self.values["OUTPUT_UNITS"] == OutputUnits.IMPERIAL:
                 cut_len_inch = self._cut_length / units_per_mm
                 postamble.append(
-                    "\n ;   Cuts = {},    Length = {:.2f}\"".format(
+                    " ;   Cuts = {},    Length = {:.2f}\"".format(
                         self._pierce_count, cut_len_inch
                     )
                 )
             else:
                 postamble.append(
-                    "\n ;   Cuts = {},    Length = {:.3f}mm".format(
+                    " ;   Cuts = {},    Length = {:.3f}mm".format(
                         self._pierce_count, self._cut_length
                     )
                 )
@@ -783,6 +829,32 @@ class MonokromPlasma(PostProcessor):
             return raw
         return super()._convert_generic_command(command)
 
+    def _get_plasma_varset_value(self, name: str, default: float) -> float:
+        """Look up a value from the document-level Plasma VarSet.
+
+        Searches self._job.Document for an App::VarSet named "Plasma" and
+        returns the requested variable's value, or the provided default
+        if the VarSet or variable does not exist.
+
+        Args:
+            name: The variable name to look up (e.g. "CutHeight", "KerfWidth").
+            default: Fallback value if the VarSet or variable is not found.
+
+        Returns:
+            The variable's float value, or default.
+        """
+        if self._job is None:
+            return default
+        doc = getattr(self._job, "Document", None)
+        if doc is None:
+            return default
+        for obj in doc.Objects:
+            if obj.Label == "Plasma" and "VarSet" in obj.TypeId:
+                value = getattr(obj, name, None)
+                if value is not None:
+                    return float(value)
+        return default
+
     def _get_material_type_code(self, material_name):
         """Map a FreeCAD material name to a Monokrom material type code.
 
@@ -807,33 +879,57 @@ class MonokromPlasma(PostProcessor):
         return self.values["DEFAULT_MATERIAL_CODE"]
 
     def _get_operation_height(self, item, height_type, default):
-        """Get operation height (StartDepth/FinalDepth) from path object."""
+        """Get operation height (StartDepth/FinalDepth) from path object.
+
+        Fallback order:
+        1. Direct property on the operation (item.StartDepth / item.FinalDepth)
+        2. Property on the operation's Base (item.Base.StartDepth / item.Base.FinalDepth)
+        3. Property on the operation's proxy (item.Proxy.StartDepth / item.Proxy.FinalDepth)
+        4. Plasma VarSet variable (PierceHeight for StartDepth, CutHeight for FinalDepth)
+        """
         try:
             if hasattr(item, height_type):
                 value = getattr(item, height_type)
-                if value is not None:
+                if value is not None and value > 0:
                     return float(value)
             elif hasattr(item, "Base") and hasattr(item.Base, height_type):
                 value = getattr(item.Base, height_type)
-                if value is not None:
+                if value is not None and value > 0:
                     return float(value)
             else:
                 proxy = getattr(item, "Proxy", None)
                 if proxy and hasattr(proxy, height_type):
                     value = getattr(proxy, height_type)
-                    if value is not None:
+                    if value is not None and value > 0:
                         return float(value)
         except (AttributeError, TypeError, ValueError) as e:
             Path.Log.debug(f"MonokromPlasma: Could not get {height_type}: {e}")
+
+        # Fallback 4: Document-level Plasma VarSet
+        # Map operation height types to Plasma VarSet variable names
+        plasma_var_map = {
+            "StartDepth": "PierceHeight",
+            "FinalDepth": "CutHeight",
+        }
+        plasma_name = plasma_var_map.get(height_type)
+        if plasma_name:
+            return self._get_plasma_varset_value(plasma_name, default)
         return default
 
     def _get_job_stock_thickness(self, job):
-        """Get material thickness from job stock, with fallback."""
+        """Get material thickness from job stock, with fallback.
+
+        Fallback order:
+        1. job.Stock.Thickness
+        2. Document-level Plasma VarSet variable "MaterialThickness"
+        3. Default value of 8.0
+        """
         if job is None:
             return 8.0
         if hasattr(job, "Stock") and hasattr(job.Stock, "Thickness"):
             return float(job.Stock.Thickness)
-        return 8.0
+        # Fallback: document-level Plasma VarSet
+        return self._get_plasma_varset_value("MaterialThickness", 8.0)
 
     def _get_job_material_name(self, job):
         """Get material name from job, checking Material.Name then Stock.Material."""
@@ -850,11 +946,37 @@ class MonokromPlasma(PostProcessor):
         Path.Log.track("MonokromPlasma.get_sanity_checks() called")
         squawks = []
 
-        # Check pierce delay vs material thickness
+        # Check pierce delay vs material thickness (amperage-aware)
+        # Formula: max(MIN_MS, BASE_MS_PER_MM * thickness / (amps / REF_AMPS))
+        # Higher amperage = shorter delay needed (inverse relationship observed
+        # in Monokrom process database). Falls back to thickness-only if
+        # CutAmps is unavailable.
         pierce_delay = self.values.get("PIERCE_DELAY", 300)
         material_thickness = self._get_job_stock_thickness(job)
 
-        recommended_delay = max(200, int(material_thickness * 50))
+        # Get CutAmps from the first operation's tool, if available
+        cut_amps = None
+        for op in getattr(getattr(job, "Operations", None), "Group", []):
+            tool = getattr(op, "Tool", None)
+            if tool is not None:
+                cut_amps = getattr(tool, "CutAmps", None)
+                break
+
+        # Calculate recommended delay using amperage-aware formula
+        if cut_amps is not None and cut_amps > 0:
+            capped_amps = min(float(cut_amps), PIERCE_DELAY_MAX_AMPS)
+            ratio = capped_amps / PIERCE_DELAY_REFERENCE_AMPS
+            recommended_delay = max(
+                PIERCE_DELAY_MIN_MS,
+                int(PIERCE_DELAY_BASE_MS_PER_MM * material_thickness / ratio)
+            )
+        else:
+            # Fallback when CutAmps unavailable: thickness-only formula
+            recommended_delay = max(
+                PIERCE_DELAY_MIN_MS,
+                int(PIERCE_DELAY_BASE_MS_PER_MM * material_thickness)
+            )
+
         if pierce_delay < recommended_delay:
             squawks.append(
                 self._create_squawk(
@@ -890,7 +1012,7 @@ class MonokromPlasma(PostProcessor):
             "It is used to take a pseudo-gcode fragment from a CAM object\n"
             "and output G-code suitable for Monokrom Plasma on LinuxCNC.\n\n"
             "Features:\n"
-            "  - Magic comment (o=0,...) with cutting parameters per operation\n"
+            "  - Magic comment (o=0,...) with cutting parameters once per job\n"
             "  - HAL feed rate reference (F#<_hal[plasmac.cut-feed-rate]>)\n"
             "  - Torch control (M3 $0 S1 / M5 $0)\n"
             "  - Material type detection from FreeCAD material name\n"
